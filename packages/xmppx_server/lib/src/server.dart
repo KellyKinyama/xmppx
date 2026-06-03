@@ -99,6 +99,8 @@ class Server {
     this.maxConnectionsPerIp = 50,
     this.maxAuthFailuresPerIp = 10,
     this.authFailureWindow = const Duration(minutes: 1),
+    this.maxAcceptsPerIp = 60,
+    this.acceptWindow = const Duration(minutes: 1),
     this.redirectPolicy,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
@@ -167,6 +169,16 @@ class Server {
   final int maxAuthFailuresPerIp;
   final Duration authFailureWindow;
 
+  /// Max TCP accepts from a single source IP within [acceptWindow]
+  /// before further accepts are short-circuited (socket destroyed +
+  /// `accept-rate-limit` event). Complements [maxConnectionsPerIp]
+  /// (which is a CONCURRENCY cap and lets a fast reconnect loop
+  /// flap through it). Sliding-window count, same shape as the
+  /// SASL throttle. Default 60/minute is generous for real users
+  /// reconnecting after network blips but stops accept-flood DoS.
+  final int maxAcceptsPerIp;
+  final Duration acceptWindow;
+
   /// RFC 6120 §4.9.3.16 server-side `see-other-host` issuance.
   /// Invoked once per accepted client stream with the resolved client
   /// IP (or `null` for non-TCP transports). Returning a non-empty
@@ -181,6 +193,7 @@ class Server {
   final Map<String, int> _connsByIp = {};
   int _conns = 0;
   final Map<String, List<DateTime>> _authFailuresByIp = {};
+  final Map<String, List<DateTime>> _acceptsByIp = {};
   final String _identityName;
   final String _identityCategory;
   final String _identityType;
@@ -329,6 +342,13 @@ class Server {
 
   void _onSocket(Socket socket) {
     final ip = socket.remoteAddress.address;
+    if (!_ipAcceptAllowed(ip)) {
+      events.emit('accept-rate-limit', ip);
+      try {
+        socket.destroy();
+      } catch (_) {}
+      return;
+    }
     if (_conns >= maxConnections ||
         (_connsByIp[ip] ?? 0) >= maxConnectionsPerIp) {
       events.emit('rate-limit', ip);
@@ -337,6 +357,7 @@ class Server {
       } catch (_) {}
       return;
     }
+    _recordAcceptForIp(ip);
     _conns++;
     _connsByIp[ip] = (_connsByIp[ip] ?? 0) + 1;
     socket.done.whenComplete(() {
@@ -359,6 +380,26 @@ class Server {
     list.removeWhere((t) => t.isBefore(cutoff));
     if (list.isEmpty) _authFailuresByIp.remove(ip);
     return list.length < maxAuthFailuresPerIp;
+  }
+
+  bool _ipAcceptAllowed(String ip) {
+    final list = _acceptsByIp[ip];
+    if (list == null) return true;
+    final cutoff = DateTime.now().subtract(acceptWindow);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    if (list.isEmpty) {
+      _acceptsByIp.remove(ip);
+      return true;
+    }
+    return list.length < maxAcceptsPerIp;
+  }
+
+  void _recordAcceptForIp(String ip) {
+    final now = DateTime.now();
+    final cutoff = now.subtract(acceptWindow);
+    final list = _acceptsByIp.putIfAbsent(ip, () => <DateTime>[]);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    list.add(now);
   }
 
   void _recordAuthFailureForIp(String ip) {
