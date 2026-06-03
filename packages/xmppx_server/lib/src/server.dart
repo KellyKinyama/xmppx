@@ -19,6 +19,7 @@ import 'offline_store.dart';
 import 'pending_subscriptions_store.dart';
 import 'pep_store.dart';
 import 'private_xml_store.dart';
+import 'remote_router.dart';
 import 'roster_store.dart';
 import 'server_stream.dart';
 import 'user_store.dart';
@@ -107,6 +108,7 @@ class Server {
     this.smAckRequestInterval = Duration.zero,
     this.smAckTimeout = const Duration(seconds: 30),
     this.redirectPolicy,
+    this.clusterRouter,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
        vcardStore = vcardStore ?? VCardStore.inMemory(),
@@ -149,6 +151,13 @@ class Server {
   final PendingSubscriptionsStore pendingSubscriptionsStore;
   final MucService? mucService;
   final Map<String, XmppComponent> _components;
+
+  /// Optional cluster bridge. When set, stanzas addressed to a bare JID
+  /// that has no local sessions are offered to [clusterRouter] for
+  /// forwarding to a peer node before falling back to offline storage.
+  /// Cluster transports also subscribe to `session-bound` /
+  /// `session-unbound` events on [events] to gossip presence.
+  RemoteRouter? clusterRouter;
   final SecurityContext? tlsContext;
   final bool tlsRequired;
   final bool inBandRegistration;
@@ -509,6 +518,7 @@ class Server {
         }
         _sessions.putIfAbsent(bareKey, () => []).add(stream);
         events.emit('session', stream);
+        events.emit('session-bound', j);
       }
     });
     stream.events.on('resumable', (Object? id, [Object? _]) {
@@ -569,6 +579,7 @@ class Server {
       if (list.isEmpty) {
         _sessions.remove(key);
         _lastLogout[key] = DateTime.now();
+        events.emit('session-unbound', jid);
       }
     }
     mucService?.removeSession(jid, _deliverToJid);
@@ -807,6 +818,12 @@ class Server {
     final bareKey = toJid.bare().toString();
     final list = _sessions[bareKey];
     if (list == null || list.isEmpty) {
+      // Cluster: try to forward to a remote node bound to this bare JID.
+      final remote = clusterRouter;
+      if (remote != null && remote.hasRemoteBinding(bareKey)) {
+        unawaited(remote.deliver(stanza));
+        return;
+      }
       if (stanza.name == 'message') {
         final mtype = stanza.attrs['type'];
         if (mtype == null || mtype == 'chat' || mtype == 'normal') {

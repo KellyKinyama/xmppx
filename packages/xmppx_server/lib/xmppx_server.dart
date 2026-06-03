@@ -18,3 +18,4 @@ export 'src/pep_store.dart';
 export 'src/pending_subscriptions_store.dart';
 export 'src/sqlite_stores.dart';
 export 'src/xmpp_component.dart';
+export 'src/remote_router.dart';

@@ -36,3 +36,4 @@ workspace:
   - packages/xmppx_push
   - packages/xmppx_admin
   - packages/xmppx_ldap
+  - packages/xmppx_cluster
