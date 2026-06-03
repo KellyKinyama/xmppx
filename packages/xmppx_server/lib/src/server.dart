@@ -463,6 +463,12 @@ class Server {
           return;
         }
       }
+      // RFC 6121 §4.3: presence probes are answered by the server on
+      // behalf of the bare JID, never delivered to the contact.
+      if (t == 'probe' && to != null && to.isNotEmpty) {
+        _handlePresenceProbe(stanza, from);
+        return;
+      }
     }
 
     // Server-targeted: empty `to`, or `to` == server domain.
@@ -2002,11 +2008,15 @@ class Server {
 
     switch (type) {
       case 'subscribe':
-        // Just route to contact. Subscription state change happens when
-        // the contact replies with 'subscribed'.
+        // RFC 6121 §3.1.5: create/refresh roster item on sender's side
+        // with ask='subscribe' (unless already subscribed to contact),
+        // then route the request to the contact.
+        _markAskSubscribe(sBare, contactBare, set: true);
         _deliverToJid(contactBare, pres);
       case 'subscribed':
         // Sender (contact-side B) approves; update both rosters and route.
+        // RFC 6121 §3.1.6: clear ask='subscribe' on requester's roster
+        // since the request is now fulfilled.
         _bumpSubscription(
           ownerBare: sBare,
           contactJid: contactBare,
@@ -2018,6 +2028,7 @@ class Server {
           contactJid: senderBare,
           map: _applySubscribedRemote,
           createIfMissing: true,
+          clearAsk: true,
         );
         _deliverToJid(contactBare, pres);
         // Send sender's (B's) current presence to recipient's (A's) sessions.
@@ -2029,6 +2040,7 @@ class Server {
           contactJid: contactBare,
           map: _applyUnsubscribe,
           createIfMissing: false,
+          clearAsk: true,
         );
         _bumpSubscription(
           ownerBare: cBare,
@@ -2039,6 +2051,8 @@ class Server {
         _deliverToJid(contactBare, pres);
       case 'unsubscribed':
         // Sender (B) revokes contact's (A's) subscription to them.
+        // RFC 6121 §3.2.2: clear ask on contact's (A's) roster since the
+        // pending request is now denied.
         _bumpSubscription(
           ownerBare: sBare,
           contactJid: contactBare,
@@ -2050,9 +2064,92 @@ class Server {
           contactJid: senderBare,
           map: _applyUnsubscribedRemote,
           createIfMissing: false,
+          clearAsk: true,
         );
         _deliverToJid(contactBare, pres);
     }
+  }
+
+  /// RFC 6121 §4.3: answer a `<presence type='probe'/>` on behalf of the
+  /// addressed bare JID. If the prober has from/both subscription on the
+  /// contact's roster, reply with each available resource's last presence
+  /// (rewritten to from=full-resource, to=prober-full). Otherwise reply
+  /// with `<presence type='unsubscribed'/>` from the bare JID.
+  void _handlePresenceProbe(Element pres, JID prober) {
+    final toAttr = pres.attrs['to'];
+    if (toAttr == null || toAttr.isEmpty) return;
+    final contactJid = parseJid(toAttr);
+    final contactBare = contactJid.bare();
+    final cBareStr = contactBare.toString();
+    final proberBareStr = prober.bare().toString();
+    final item = rosterStore.getItem(cBareStr, proberBareStr);
+    final allowed = item != null &&
+        (item.subscription == Subscription.from ||
+            item.subscription == Subscription.both);
+    if (!allowed) {
+      final reject = Element('presence', {
+        'from': cBareStr,
+        'to': prober.toString(),
+        'type': 'unsubscribed',
+      });
+      _deliverToJid(prober, reject);
+      return;
+    }
+    final sessions = _sessions[cBareStr];
+    if (sessions == null || sessions.isEmpty) {
+      // Contact is offline: per §4.3 the server SHOULD reply with an
+      // unavailable presence (with last-seen if known, but we keep it
+      // minimal here).
+      final unavail = Element('presence', {
+        'from': cBareStr,
+        'to': prober.toString(),
+        'type': 'unavailable',
+      });
+      _deliverToJid(prober, unavail);
+      return;
+    }
+    for (final s in sessions) {
+      final fullJid = s.boundJid;
+      if (fullJid == null) continue;
+      final last = _lastPresence[fullJid.toString()];
+      if (last == null) continue;
+      final reply = _clonePresence(last, fromJid: fullJid, toJid: prober);
+      _deliverToJid(prober, reply);
+    }
+  }
+
+  /// RFC 6121 §3.1.5: stamp ask='subscribe' on owner's roster entry for
+  /// [contactJid] (creating a fresh `none` item if missing) and push the
+  /// updated item to the owner's interested resources. If the owner is
+  /// already subscribed (to/both) to the contact, nothing changes.
+  void _markAskSubscribe(String ownerBare, JID contactJid, {required bool set}) {
+    final cBare = contactJid.toString();
+    var existing = rosterStore.getItem(ownerBare, cBare);
+    if (existing == null) {
+      if (!set) return;
+      existing = RosterItem(
+        jid: contactJid,
+        subscription: Subscription.none,
+        askSubscribe: true,
+      );
+      rosterStore.put(ownerBare, existing);
+      _pushRosterItem(ownerBare, existing);
+      return;
+    }
+    if (existing.subscription == Subscription.to ||
+        existing.subscription == Subscription.both) {
+      // Already subscribed; no ask state needed.
+      if (existing.askSubscribe) {
+        existing.askSubscribe = false;
+        rosterStore.put(ownerBare, existing);
+        _pushRosterItem(ownerBare, existing);
+      }
+      return;
+    }
+    if (existing.askSubscribe == set) return;
+    existing.askSubscribe = set;
+    rosterStore.put(ownerBare, existing);
+    _pushRosterItem(ownerBare, existing);
   }
 
   void _bumpSubscription({
@@ -2060,6 +2157,7 @@ class Server {
     required JID contactJid,
     required Subscription Function(Subscription) map,
     required bool createIfMissing,
+    bool clearAsk = false,
   }) {
     final cBare = contactJid.toString();
     final existing = rosterStore.getItem(ownerBare, cBare);
@@ -2073,8 +2171,11 @@ class Server {
       return;
     }
     final newSub = map(existing.subscription);
-    if (newSub == existing.subscription) return;
+    final wasAsk = existing.askSubscribe;
+    final nextAsk = clearAsk ? false : wasAsk;
+    if (newSub == existing.subscription && nextAsk == wasAsk) return;
     existing.subscription = newSub;
+    existing.askSubscribe = nextAsk;
     rosterStore.put(ownerBare, existing);
     _pushRosterItem(ownerBare, existing);
   }

@@ -38,6 +38,7 @@ class RosterItem {
     required this.jid,
     this.name,
     this.subscription = Subscription.none,
+    this.askSubscribe = false,
     Iterable<String>? groups,
   }) : groups = List.of(groups ?? const <String>[]);
 
@@ -45,6 +46,11 @@ class RosterItem {
   final JID jid;
   String? name;
   Subscription subscription;
+
+  /// RFC 6121 §2.1.2.2: roster item carries `ask='subscribe'` while the
+  /// owner has an outstanding outbound subscription request that the
+  /// contact has neither approved (subscribed) nor denied (unsubscribed).
+  bool askSubscribe;
   final List<String> groups;
 
   Element toXml() {
@@ -52,6 +58,7 @@ class RosterItem {
       'jid': jid.toString(),
       'subscription': subscription.wire,
     });
+    if (askSubscribe) el.attrs['ask'] = 'subscribe';
     final n = name;
     if (n != null && n.isNotEmpty) el.attrs['name'] = n;
     for (final g in groups) {

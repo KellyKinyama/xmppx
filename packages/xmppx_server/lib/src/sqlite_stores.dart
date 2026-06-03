@@ -97,6 +97,17 @@ class SqliteStores {
         PRIMARY KEY(owner, name, xmlns)
       );
     ''');
+
+    // Idempotent column adds for upgrades from earlier schemas.
+    final rosterCols = _db
+        .select('PRAGMA table_info(roster)')
+        .map((r) => r['name'] as String)
+        .toSet();
+    if (!rosterCols.contains('ask_subscribe')) {
+      _db.execute(
+        'ALTER TABLE roster ADD COLUMN ask_subscribe INTEGER NOT NULL DEFAULT 0',
+      );
+    }
   }
 }
 
@@ -193,6 +204,7 @@ class _SqliteRosterStore implements RosterStore {
       jid: parseJid(r['contact'] as String),
       name: r['name'] as String?,
       subscription: SubscriptionWire.parse(r['subscription'] as String),
+      askSubscribe: (r['ask_subscribe'] as int? ?? 0) != 0,
       groups: groups.isEmpty ? const <String>[] : groups.split('\n'),
     );
   }
@@ -200,7 +212,8 @@ class _SqliteRosterStore implements RosterStore {
   @override
   List<RosterItem> get(String ownerBare) {
     final rows = _db.select(
-      'SELECT contact, name, subscription, groups FROM roster WHERE owner = ?',
+      'SELECT contact, name, subscription, groups, ask_subscribe '
+      'FROM roster WHERE owner = ?',
       [ownerBare],
     );
     return rows.map(_rowToItem).toList();
@@ -209,7 +222,7 @@ class _SqliteRosterStore implements RosterStore {
   @override
   RosterItem? getItem(String ownerBare, String contactBare) {
     final rows = _db.select(
-      'SELECT contact, name, subscription, groups FROM roster '
+      'SELECT contact, name, subscription, groups, ask_subscribe FROM roster '
       'WHERE owner = ? AND contact = ?',
       [ownerBare, contactBare],
     );
@@ -220,18 +233,20 @@ class _SqliteRosterStore implements RosterStore {
   void put(String ownerBare, RosterItem item) {
     final contact = item.jid.bare().toString();
     _db.execute(
-      'INSERT INTO roster(owner, contact, name, subscription, groups) '
-      'VALUES(?,?,?,?,?) '
+      'INSERT INTO roster(owner, contact, name, subscription, groups, ask_subscribe) '
+      'VALUES(?,?,?,?,?,?) '
       'ON CONFLICT(owner, contact) DO UPDATE SET '
       'name = excluded.name, '
       'subscription = excluded.subscription, '
-      'groups = excluded.groups',
+      'groups = excluded.groups, '
+      'ask_subscribe = excluded.ask_subscribe',
       [
         ownerBare,
         contact,
         item.name,
         item.subscription.wire,
         item.groups.join('\n'),
+        item.askSubscribe ? 1 : 0,
       ],
     );
     _bumpVer(ownerBare);

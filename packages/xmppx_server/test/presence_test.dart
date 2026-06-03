@@ -84,14 +84,26 @@ void main() {
         (e) => e.name == 'presence' && e.attrs['type'] == 'subscribe',
       );
 
-      // Alice receives a roster push (subscription='to') AND a 'subscribed'
-      // presence stanza in response.
-      final aliceRosterPush = _firstStanza(
+      // RFC 6121 §3.1.5: Alice gets an immediate roster push carrying
+      // ask='subscribe' on the new item before Bob has approved.
+      final aliceAskPush = _firstStanza(
         alice,
         (e) =>
             e.name == 'iq' &&
             e.attrs['type'] == 'set' &&
-            e.getChild('query', nsRoster) != null,
+            (e.getChild('query', nsRoster)?.getChild('item')?.attrs['ask']) ==
+                'subscribe',
+      );
+      // After Bob approves, Alice gets a second push carrying subscription='to'
+      // AND a 'subscribed' presence stanza in response.
+      final aliceToPush = _firstStanza(
+        alice,
+        (e) =>
+            e.name == 'iq' &&
+            e.attrs['type'] == 'set' &&
+            (e.getChild('query', nsRoster)?.getChild('item')?.attrs[
+                    'subscription']) ==
+                'to',
       );
       final aliceSubscribed = _firstStanza(
         alice,
@@ -113,16 +125,24 @@ void main() {
       );
       await bobGotSubscribe;
 
+      // Alice's ask='subscribe' push lands before Bob's reply.
+      final aAsk = await aliceAskPush;
+      final aAskItem = aAsk.getChild('query', nsRoster)!.getChild('item')!;
+      expect(aAskItem.attrs['jid'], 'bob@example.com');
+      expect(aAskItem.attrs['subscription'], 'none');
+      expect(aAskItem.attrs['ask'], 'subscribe');
+
       // Step 2: Bob accepts.
       await bob.send(
         Element('presence', {'type': 'subscribed', 'to': 'alice@example.com'}),
       );
 
-      // Alice sees: roster push with B=to, then subscribed presence.
-      final aPush = await aliceRosterPush;
+      // Alice sees: roster push with B=to (ask cleared), then subscribed.
+      final aPush = await aliceToPush;
       final aItem = aPush.getChild('query', nsRoster)!.getChild('item')!;
       expect(aItem.attrs['jid'], 'bob@example.com');
       expect(aItem.attrs['subscription'], 'to');
+      expect(aItem.attrs['ask'], isNull);
 
       final aSub = await aliceSubscribed;
       expect(aSub.attrs['from'], 'bob@example.com');
@@ -137,6 +157,7 @@ void main() {
       final aRoster = server.rosterStore.get('alice@example.com');
       expect(aRoster.length, 1);
       expect(aRoster.single.subscription, Subscription.to);
+      expect(aRoster.single.askSubscribe, isFalse);
 
       final bRoster = server.rosterStore.get('bob@example.com');
       expect(bRoster.length, 1);
@@ -312,6 +333,179 @@ void main() {
       final bPush = await bobPushed;
       final bItem = bPush.getChild('query', nsRoster)!.getChild('item')!;
       expect(bItem.attrs['subscription'], 'to'); // both → to
+    });
+
+    test('subscribe to non-contact pushes ask=subscribe to requester',
+        () async {
+      final alice = await _bind('alice@example.com', 'secret', resource: 'a');
+      final aliceAskPush = _firstStanza(
+        alice,
+        (e) =>
+            e.name == 'iq' &&
+            e.attrs['type'] == 'set' &&
+            (e.getChild('query', nsRoster)?.getChild('item')?.attrs['ask']) ==
+                'subscribe',
+      );
+      await alice.send(
+        Element('presence', {'type': 'subscribe', 'to': 'bob@example.com'}),
+      );
+      final push = await aliceAskPush;
+      final item = push.getChild('query', nsRoster)!.getChild('item')!;
+      expect(item.attrs['jid'], 'bob@example.com');
+      expect(item.attrs['subscription'], 'none');
+      expect(item.attrs['ask'], 'subscribe');
+
+      final stored = server.rosterStore.getItem(
+        'alice@example.com',
+        'bob@example.com',
+      )!;
+      expect(stored.askSubscribe, isTrue);
+    });
+
+    test('unsubscribed clears ask=subscribe on requester roster', () async {
+      final alice = await _bind('alice@example.com', 'secret', resource: 'a');
+      final bob = await _bind('bob@example.com', 'hunter2', resource: 'b');
+
+      // 1. Alice subscribes -> sets ask=subscribe. Register listeners FIRST
+      // because the server emits eagerly and we'd otherwise miss the push.
+      final bobGotSub = _firstStanza(
+        bob,
+        (e) => e.name == 'presence' && e.attrs['type'] == 'subscribe',
+      );
+      final aliceAskPush = _firstStanza(
+        alice,
+        (e) =>
+            e.name == 'iq' &&
+            (e.getChild('query', nsRoster)?.getChild('item')?.attrs['ask']) ==
+                'subscribe',
+      );
+      // 2. Listener for the cleared push goes before we trigger the action
+      // that produces it as well.
+      final aliceClearPush = _firstStanza(
+        alice,
+        (e) =>
+            e.name == 'iq' &&
+            e.attrs['type'] == 'set' &&
+            e.getChild('query', nsRoster) != null &&
+            e.getChild('query', nsRoster)!.getChild('item') != null &&
+            e.getChild('query', nsRoster)!.getChild('item')!.attrs['ask'] ==
+                null &&
+            e.getChild('query', nsRoster)!.getChild('item')!.attrs['jid'] ==
+                'bob@example.com',
+      );
+
+      await alice.send(
+        Element('presence', {'type': 'subscribe', 'to': 'bob@example.com'}),
+      );
+      await bobGotSub;
+      await aliceAskPush;
+
+      // 3. Bob denies with unsubscribed.
+      await bob.send(
+        Element('presence', {
+          'type': 'unsubscribed',
+          'to': 'alice@example.com',
+        }),
+      );
+      final push = await aliceClearPush;
+      final item = push.getChild('query', nsRoster)!.getChild('item')!;
+      expect(item.attrs['subscription'], 'none');
+      expect(item.attrs['ask'], isNull);
+
+      final stored = server.rosterStore.getItem(
+        'alice@example.com',
+        'bob@example.com',
+      )!;
+      expect(stored.askSubscribe, isFalse);
+    });
+
+    test(
+      'probe from subscribed contact yields available presence from each '
+      'resource',
+      () async {
+        // Pre-seed the roster so the server treats them as already
+        // mutually subscribed (skip the subscribe/subscribed dance).
+        server.rosterStore.put(
+          'alice@example.com',
+          RosterItem(
+            jid: parseJid('bob@example.com'),
+            subscription: Subscription.both,
+          ),
+        );
+        server.rosterStore.put(
+          'bob@example.com',
+          RosterItem(
+            jid: parseJid('alice@example.com'),
+            subscription: Subscription.both,
+          ),
+        );
+
+        final alice = await _bind('alice@example.com', 'secret', resource: 'a');
+        final bob = await _bind('bob@example.com', 'hunter2', resource: 'b');
+
+        // Each goes online with initial presence.
+        await alice.send(Element('presence'));
+        await bob.send(Element('presence'));
+
+        // Wait for alice to see bob's available presence (so we know the
+        // session online + presence cache are populated).
+        await _firstStanza(
+          alice,
+          (e) =>
+              e.name == 'presence' &&
+              e.attrs['type'] == null &&
+              (e.attrs['from'] ?? '').startsWith('bob@example.com/'),
+        );
+
+        // Bob probes alice (intentionally directed at bare JID).
+        final bobGotProbeReply = _firstStanza(
+          bob,
+          (e) =>
+              e.name == 'presence' &&
+              e.attrs['type'] == null &&
+              (e.attrs['from'] ?? '').startsWith('alice@example.com/'),
+          timeout: const Duration(seconds: 3),
+        );
+        await bob.send(
+          Element('presence', {
+            'type': 'probe',
+            'to': 'alice@example.com',
+          }),
+        );
+        final reply = await bobGotProbeReply;
+        expect(reply.attrs['from'], 'alice@example.com/a');
+        expect(reply.attrs['to'], startsWith('bob@example.com/'));
+      },
+    );
+
+    test('probe from non-subscribed prober replies with type=unsubscribed',
+        () async {
+      // Alice has Bob in roster but Bob does NOT have Alice. Bob probes alice.
+      server.rosterStore.put(
+        'alice@example.com',
+        RosterItem(
+          jid: parseJid('bob@example.com'),
+          subscription: Subscription.none,
+        ),
+      );
+
+      final alice = await _bind('alice@example.com', 'secret', resource: 'a');
+      final bob = await _bind('bob@example.com', 'hunter2', resource: 'b');
+      await alice.send(Element('presence'));
+
+      final rejected = _firstStanza(
+        bob,
+        (e) =>
+            e.name == 'presence' &&
+            e.attrs['type'] == 'unsubscribed' &&
+            e.attrs['from'] == 'alice@example.com',
+      );
+      await bob.send(
+        Element('presence', {'type': 'probe', 'to': 'alice@example.com'}),
+      );
+      final r = await rejected;
+      expect(r.attrs['type'], 'unsubscribed');
+      expect(r.attrs['to'], startsWith('bob@example.com/'));
     });
   });
 }
