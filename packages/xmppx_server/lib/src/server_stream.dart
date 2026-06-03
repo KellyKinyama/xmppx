@@ -112,10 +112,16 @@ class ServerStream {
   final List<Element> _csiDeferred = [];
   bool get csiActive => _csiActive;
   int get csiDeferredCount => _csiDeferred.length;
+  // XEP-0198 §4: counters are 32-bit unsigned that wrap to 0 at 2^32.
   int _smInbound = 0;
   int _smOutbound = 0;
+  // Last 'h' value the client has acknowledged from us; used together
+  // with modular arithmetic to validate incoming <a h=N/> and reject
+  // bogus counts per XEP-0198 §8.
+  int _smLastAckedH = 0;
   bool _smResumable = false;
   final List<({int seq, Element el})> _smUnacked = [];
+  static const int _smMod = 0x100000000;
   bool get smEnabled => _smEnabled;
   bool get smResumable => _smResumable;
   String? get smId => _smId;
@@ -605,7 +611,7 @@ class ServerStream {
       return;
     }
     final h = int.tryParse(hStr);
-    if (h == null) {
+    if (h == null || h < 0 || h >= _smMod) {
       await _sendResumeFailure('bad-request');
       return;
     }
@@ -614,16 +620,25 @@ class ServerStream {
       await _sendResumeFailure('item-not-found');
       return;
     }
+    // XEP-0198 §5.2: client's 'h' on <resume/> is how many stanzas it
+    // handled from the previous session. Validate via modular distance
+    // against the old session's last-acked baseline before adopting.
+    final delta = (h - old._smLastAckedH) & 0xFFFFFFFF;
+    if (delta > old._smUnacked.length) {
+      await _sendResumeFailure('bad-request', includeH: true);
+      return;
+    }
     // Take over old session state.
     _boundJid = old._boundJid;
     _smInbound = old._smInbound;
     _smOutbound = old._smOutbound;
+    _smLastAckedH = h;
     _smId = old._smId;
     _smEnabled = true;
     _smResumable = true;
     carbonsEnabled = old.carbonsEnabled;
-    // Prune old unacked queue by client's h, copy remainder.
-    old._smUnacked.removeWhere((e) => e.seq <= h);
+    // Prune old unacked queue using the validated modular delta.
+    if (delta > 0) old._smUnacked.removeRange(0, delta);
     _smUnacked.addAll(old._smUnacked);
     await _send(
       Element('resumed', {
@@ -642,8 +657,16 @@ class ServerStream {
     events.emit('resumed', _boundJid);
   }
 
-  Future<void> _sendResumeFailure(String condition) async {
-    final f = Element('failed', {'xmlns': _nsSm3});
+  Future<void> _sendResumeFailure(
+    String condition, {
+    bool includeH = true,
+  }) async {
+    // XEP-0198 §5.2: <failed/> SHOULD carry h='current_inbound' so the
+    // client knows how many of its stanzas we processed.
+    final f = Element('failed', {
+      'xmlns': _nsSm3,
+      if (includeH) 'h': '$_smInbound',
+    });
     f.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas'});
     await _send(f);
   }
@@ -672,7 +695,7 @@ class ServerStream {
       return;
     }
     if (_smEnabled && _isStanza(el)) {
-      _smInbound++;
+      _smInbound = (_smInbound + 1) & 0xFFFFFFFF;
     }
     final fn = _onStanza;
     final from = _boundJid;
@@ -705,8 +728,24 @@ class ServerStream {
   void _smHandleAck(Element el) {
     if (!_smEnabled) return;
     final h = int.tryParse(el.attrs['h'] ?? '');
-    if (h == null) return;
-    _smUnacked.removeWhere((e) => e.seq <= h);
+    if (h == null || h < 0 || h >= _smMod) return;
+    // XEP-0198 §8: validate the ack via modular distance from the last
+    // acked value. If the client claims to have handled more than we
+    // have actually sent, close with <handled-count-too-high/>.
+    final delta = (h - _smLastAckedH) & 0xFFFFFFFF;
+    if (delta > _smUnacked.length) {
+      final app = Element('handled-count-too-high', {
+        'xmlns': _nsSm3,
+        'h': '$h',
+        'send-count': '$_smOutbound',
+      });
+      unawaited(_streamErrorAndClose('undefined-condition', application: app));
+      return;
+    }
+    if (delta > 0) {
+      _smUnacked.removeRange(0, delta);
+      _smLastAckedH = h;
+    }
   }
 
   // -- outbound API --------------------------------------------------------
@@ -725,7 +764,7 @@ class ServerStream {
       await _csiFlush();
     }
     if (_smEnabled && _isStanza(el)) {
-      _smOutbound++;
+      _smOutbound = (_smOutbound + 1) & 0xFFFFFFFF;
       _smUnacked.add((seq: _smOutbound, el: el));
     }
     el.parent = _outRoot;
@@ -836,6 +875,7 @@ class ServerStream {
   Future<void> _streamErrorAndClose(
     String condition, {
     String? text,
+    Element? application,
   }) async {
     final err = Element('stream:error');
     err.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams'});
@@ -846,6 +886,10 @@ class ServerStream {
             'xml:lang': 'en',
           })
           .t(text);
+    }
+    if (application != null) {
+      application.parent = err;
+      err.children.add(application);
     }
     await _send(err);
     await close();
