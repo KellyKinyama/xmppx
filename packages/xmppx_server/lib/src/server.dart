@@ -94,6 +94,7 @@ class Server {
     Map<String, BobBlob>? bobBlobs,
     List<AdHocCommand>? adHocCommands,
     this.inBandRegistration = false,
+    this.maxStanzaSize = 262144,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
        vcardStore = vcardStore ?? VCardStore.inMemory(),
@@ -135,6 +136,12 @@ class Server {
   final SecurityContext? tlsContext;
   final bool tlsRequired;
   final bool inBandRegistration;
+  /// Soft cap (chars) on a single in-progress XML element before the
+  /// connection is killed with `<policy-violation/>`. Counted as the
+  /// number of UTF-8-decoded characters buffered by the parser without
+  /// yet emitting a complete stanza; benign chat traffic stays well
+  /// below the default 256 KB.
+  final int maxStanzaSize;
   final String _identityName;
   final String _identityCategory;
   final String _identityType;
@@ -313,6 +320,7 @@ class Server {
       inBandRegistration: inBandRegistration,
       resumeLookup: _lookupResumable,
       onResumed: _onResumed,
+      maxStanzaSize: maxStanzaSize,
     );
     stream.events.on('online', (Object? j, [Object? _]) {
       if (j is JID) {

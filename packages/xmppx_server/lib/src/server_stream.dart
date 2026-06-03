@@ -80,13 +80,15 @@ class ServerStream {
     bool inBandRegistration = false,
     ResumeLookup? resumeLookup,
     ResumeAdopted? onResumed,
+    int maxStanzaSize = 262144,
   }) : _ns = namespace,
        _onStanza = onStanza,
        _tlsContext = tlsContext,
        _tlsRequired = tlsRequired,
        _inBandRegistration = inBandRegistration,
        _resumeLookup = resumeLookup,
-       _onResumed = onResumed {
+       _onResumed = onResumed,
+       _maxStanzaSize = maxStanzaSize {
     _attach();
   }
 
@@ -99,6 +101,8 @@ class ServerStream {
   final bool _inBandRegistration;
   final ResumeLookup? _resumeLookup;
   final ResumeAdopted? _onResumed;
+  final int _maxStanzaSize;
+  int _pendingBytes = 0;
   StanzaRouteFn? _onStanza;
   set onStanza(StanzaRouteFn fn) => _onStanza = fn;
 
@@ -160,6 +164,7 @@ class ServerStream {
         .listen(
           (s) {
             try {
+              _pendingBytes += s.length;
               _parser.write(s);
             } catch (e) {
               // Parser.write may rethrow after invoking onError; we've
@@ -167,12 +172,27 @@ class ServerStream {
               // keep the listen subscription alive long enough for the
               // outbound `<stream:error>` write to flush.
               _onParserError(e);
+              return;
+            }
+            // RFC 6120 §4.9.3.14: bound the parser's in-flight buffer
+            // so a malicious client can't OOM the server with a single
+            // unterminated element.
+            if (_pendingBytes > _maxStanzaSize && !_policyViolated) {
+              _policyViolated = true;
+              unawaited(
+                _streamErrorAndClose(
+                  'policy-violation',
+                  text: 'stanza exceeds maximum size of $_maxStanzaSize chars',
+                ),
+              );
             }
           },
           onError: (Object e, StackTrace _) => events.emit('error', e),
           onDone: _onTransportDone,
         );
   }
+
+  bool _policyViolated = false;
 
   void _attachParserCallbacks() {
     _parser.onStart = _onClientHeader;
@@ -201,6 +221,8 @@ class ServerStream {
   // -- inbound -------------------------------------------------------------
 
   Future<void> _onClientHeader(Element clientRoot) async {
+    // The stream header has been fully consumed by the parser.
+    _pendingBytes = 0;
     // Always emit our response `<stream:stream>` first so any error we
     // raise has a properly opened stream context (RFC 6120 §4.9.1.1).
     final hdr = Element('stream:stream', {
@@ -240,6 +262,12 @@ class ServerStream {
   }
 
   Future<void> _onClientElement(Element el) async {
+    // Approximate bytes consumed by this stanza so the in-flight
+    // buffer accounting stays accurate when multiple stanzas share a
+    // chunk; underestimating is fine, the next chunk will flush.
+    final consumed = el.toString().length;
+    _pendingBytes -= consumed;
+    if (_pendingBytes < 0) _pendingBytes = 0;
     try {
       switch (_state) {
         case ServerStreamState.awaitingStartTls:
