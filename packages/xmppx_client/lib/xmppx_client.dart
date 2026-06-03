@@ -6,4 +6,6 @@
 /// their own packages and can be added via [Client.saslFactory].
 library;
 
+export 'package:xmppx_connection/xmppx_connection.dart' show StreamError;
+
 export 'src/client.dart';

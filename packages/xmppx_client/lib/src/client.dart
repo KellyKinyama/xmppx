@@ -56,6 +56,54 @@ class Client implements SaslEntity {
     return Client(connection: conn, resource: resource);
   }
 
+  /// Connect over TCP and run [start], transparently following
+  /// `<see-other-host/>` stream-error redirects (RFC 6120 §4.9.3.16).
+  ///
+  /// Each redirect tears down the failed transport and dials the host:port
+  /// carried in the error's condition element. Caps the total number of
+  /// redirects at [maxRedirects] (default 3) to bound malicious or
+  /// misconfigured chains. Any non-redirect [StreamError] — and the
+  /// `see-other-host` itself once the cap is exceeded — is rethrown.
+  static Future<Client> connectTcp({
+    required String host,
+    int port = 5222,
+    required JID jid,
+    required String password,
+    String? resource,
+    bool startTls = false,
+    bool Function(X509Certificate)? onBadCertificate,
+    int maxRedirects = 3,
+  }) async {
+    var targetHost = host;
+    var targetPort = port;
+    for (var attempt = 0; attempt <= maxRedirects; attempt++) {
+      final c = await Client.tcp(
+        host: targetHost,
+        port: targetPort,
+        resource: resource,
+      );
+      try {
+        await c.start(
+          jid: jid,
+          password: password,
+          startTls: startTls,
+          onBadCertificate: onBadCertificate,
+        );
+        return c;
+      } on StreamError catch (e) {
+        await c.stop(timeout: const Duration(milliseconds: 500));
+        final redirect = e.seeOtherHost;
+        if (redirect == null || attempt == maxRedirects) rethrow;
+        targetHost = redirect.host;
+        targetPort = redirect.port;
+      } catch (_) {
+        await c.stop(timeout: const Duration(milliseconds: 500));
+        rethrow;
+      }
+    }
+    throw StateError('connectTcp: redirect loop exhausted');
+  }
+
   final Connection _connection;
   String? _resource;
 
