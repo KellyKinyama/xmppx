@@ -26,3 +26,5 @@ dependencies:
 dev_dependencies:
   test: ^1.25.0
   lints: ^5.0.0
+  xmppx_sasl_anonymous: ^0.0.1
+  xmppx_server: ^0.0.1

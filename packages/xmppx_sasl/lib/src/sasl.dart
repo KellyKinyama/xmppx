@@ -92,8 +92,11 @@ Future<void> _authenticate({
   Element? firstFrame;
   if (mechanism.clientFirst) {
     final resp = await mechanism.response(credentials);
-    firstFrame = Element('auth', {'xmlns': nsSasl, 'mechanism': mechanism.name})
-      ..t(resp == null ? '' : _b64(resp));
+    // RFC 6120 §6.4.2: an empty initial response MUST be transmitted as
+    // a single '=' character; a missing response means the <auth/> has
+    // no text content at all.
+    firstFrame = Element('auth', {'xmlns': nsSasl, 'mechanism': mechanism.name});
+    if (resp != null) firstFrame.t(resp.isEmpty ? '=' : _b64(resp));
   } else {
     firstFrame = Element('auth', {
       'xmlns': nsSasl,
@@ -116,7 +119,8 @@ Future<void> _authenticate({
           final reply = Element('response', {
             'xmlns': nsSasl,
             'mechanism': mechanism.name,
-          })..t(resp == null ? '' : _b64(resp));
+          });
+          if (resp != null) reply.t(resp.isEmpty ? '=' : _b64(resp));
           await entity.send(reply);
           return;
         case 'failure':
