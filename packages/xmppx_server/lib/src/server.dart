@@ -16,6 +16,7 @@ import 'entity_caps.dart';
 import 'message_archive.dart';
 import 'muc_service.dart';
 import 'offline_store.dart';
+import 'pending_subscriptions_store.dart';
 import 'pep_store.dart';
 import 'private_xml_store.dart';
 import 'roster_store.dart';
@@ -77,6 +78,7 @@ class Server {
     PepStore? pepStore,
     MessageArchive? archive,
     BlockStore? blockStore,
+    PendingSubscriptionsStore? pendingSubscriptionsStore,
     MucService? mucService,
     SecurityContext? tlsContext,
     bool tlsRequired = true,
@@ -99,6 +101,8 @@ class Server {
        pepStore = pepStore ?? PepStore.inMemory(),
        archive = archive ?? MessageArchive.inMemory(),
        blockStore = blockStore ?? BlockStore.inMemory(),
+       pendingSubscriptionsStore = pendingSubscriptionsStore ??
+           PendingSubscriptionsStore.inMemory(),
        mucService = mucService,
        tlsContext = tlsContext,
        tlsRequired = tlsRequired,
@@ -126,6 +130,7 @@ class Server {
   final PepStore pepStore;
   final MessageArchive archive;
   final BlockStore blockStore;
+  final PendingSubscriptionsStore pendingSubscriptionsStore;
   final MucService? mucService;
   final SecurityContext? tlsContext;
   final bool tlsRequired;
@@ -2008,6 +2013,21 @@ class Server {
           }
         }
       }
+      // (3b) RFC 6121 §3.1.3: re-deliver any pending inbound subscription
+      // requests that arrived while we were offline. Entries persist
+      // until we answer with subscribed / unsubscribed, so a client that
+      // ignores a request will see it again on next login.
+      final pending = pendingSubscriptionsStore.pending(bareKey);
+      if (pending.isNotEmpty) {
+        for (final reqBare in List<String>.from(pending)) {
+          final p = Element('presence', {
+            'type': 'subscribe',
+            'from': reqBare,
+            'to': bareKey,
+          });
+          _deliverToJid(from, p);
+        }
+      }
       for (final it in rosterStore.get(bareKey)) {
         if (it.subscription != Subscription.to &&
             it.subscription != Subscription.both) {
@@ -2049,6 +2069,11 @@ class Server {
         // with ask='subscribe' (unless already subscribed to contact),
         // then route the request to the contact.
         _markAskSubscribe(sBare, contactBare, set: true);
+        // RFC 6121 §3.1.3: record the request so it can be re-delivered
+        // on the contact's next available presence (even if the contact
+        // is online right now — the request stays pending until they
+        // answer with subscribed / unsubscribed).
+        pendingSubscriptionsStore.add(cBare, sBare);
         _deliverToJid(contactBare, pres);
       case 'subscribed':
         // Sender (contact-side B) approves; update both rosters and route.
@@ -2067,6 +2092,8 @@ class Server {
           createIfMissing: true,
           clearAsk: true,
         );
+        // The contact answered — drop any pending record on their side.
+        pendingSubscriptionsStore.remove(sBare, cBare);
         _deliverToJid(contactBare, pres);
         // Send sender's (B's) current presence to recipient's (A's) sessions.
         _broadcastLastPresenceFrom(senderBare, toBare: contactBare);
@@ -2103,6 +2130,8 @@ class Server {
           createIfMissing: false,
           clearAsk: true,
         );
+        // Denial / cancellation — drop the pending record too.
+        pendingSubscriptionsStore.remove(sBare, cBare);
         _deliverToJid(contactBare, pres);
     }
   }

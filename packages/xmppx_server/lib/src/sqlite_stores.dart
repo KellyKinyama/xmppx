@@ -8,6 +8,7 @@ import 'package:xmppx_xml/xmppx_xml.dart';
 import 'block_store.dart';
 import 'message_archive.dart';
 import 'offline_store.dart';
+import 'pending_subscriptions_store.dart';
 import 'private_xml_store.dart';
 import 'roster_store.dart';
 import 'user_store.dart';
@@ -40,6 +41,8 @@ class SqliteStores {
   late final MessageArchive archive = _SqliteArchive(_db);
   late final BlockStore blocks = _SqliteBlockStore(_db);
   late final PrivateXmlStore privateXml = _SqlitePrivateXmlStore(_db);
+  late final PendingSubscriptionsStore pendingSubscriptions =
+      _SqlitePendingSubscriptionsStore(_db);
 
   /// Release the SQLite handle. Stores become unusable after this.
   void close() => _db.dispose();
@@ -95,6 +98,11 @@ class SqliteStores {
         xmlns TEXT NOT NULL,
         xml TEXT NOT NULL,
         PRIMARY KEY(owner, name, xmlns)
+      );
+      CREATE TABLE IF NOT EXISTS pending_subscriptions (
+        contact TEXT NOT NULL,
+        requester TEXT NOT NULL,
+        PRIMARY KEY(contact, requester)
       );
     ''');
 
@@ -479,5 +487,39 @@ class _SqlitePrivateXmlStore implements PrivateXmlStore {
       'ON CONFLICT(owner, name, xmlns) DO UPDATE SET xml = excluded.xml',
       [bareJid, item.name, xmlns, item.toString()],
     );
+  }
+}
+
+// -- pending subscriptions -----------------------------------------------
+
+class _SqlitePendingSubscriptionsStore implements PendingSubscriptionsStore {
+  _SqlitePendingSubscriptionsStore(this._db);
+  final Database _db;
+
+  @override
+  void add(String contactBare, String requesterBare) {
+    _db.execute(
+      'INSERT OR IGNORE INTO pending_subscriptions(contact, requester) '
+      'VALUES(?,?)',
+      [contactBare, requesterBare],
+    );
+  }
+
+  @override
+  void remove(String contactBare, String requesterBare) {
+    _db.execute(
+      'DELETE FROM pending_subscriptions WHERE contact = ? AND requester = ?',
+      [contactBare, requesterBare],
+    );
+  }
+
+  @override
+  List<String> pending(String contactBare) {
+    final r = _db.select(
+      'SELECT requester FROM pending_subscriptions WHERE contact = ? '
+      'ORDER BY rowid',
+      [contactBare],
+    );
+    return [for (final row in r) row['requester'] as String];
   }
 }
