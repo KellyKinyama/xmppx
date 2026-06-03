@@ -68,12 +68,18 @@ class S2SManager {
   S2SManager({
     required this.server,
     required this.secret,
+    this.maxStanzaSize = 262144,
   }) {
     server.remoteRouter = _onOutbound;
   }
 
   final Server server;
   final String secret;
+  /// Soft cap (chars) on a single in-flight XML element on s2s
+  /// connections. Mirrors `Server.maxStanzaSize` on the c2s side
+  /// (RFC 6120 §4.9.3.14). Applied to both inbound and outbound
+  /// peer streams.
+  final int maxStanzaSize;
   String get domain => server.domain;
 
   final Map<String, S2SPeer> _peers = {};
@@ -158,6 +164,7 @@ class S2SManager {
         remoteDomain: remote,
         peer: peer,
         secret: secret,
+        maxStanzaSize: maxStanzaSize,
       );
       _outgoing[remote] = out;
       out.done.whenComplete(() {
@@ -198,6 +205,7 @@ class S2SManager {
       peers: _peers,
       socket: socket,
       onStanza: server.routeRemoteInbound,
+      maxStanzaSize: maxStanzaSize,
     );
     _incoming.add(inc);
     inc.done.whenComplete(() => _incoming.remove(inc));
@@ -213,12 +221,14 @@ class _Outgoing {
     required this.remoteDomain,
     required this.peer,
     required this.secret,
+    required this.maxStanzaSize,
   });
 
   final String localDomain;
   final String remoteDomain;
   final S2SPeer peer;
   final String secret;
+  final int maxStanzaSize;
 
   Socket? _socket;
   final Parser _parser = Parser();
@@ -227,6 +237,8 @@ class _Outgoing {
   final List<Element> _queue = [];
   final Completer<void> _done = Completer<void>();
   Future<void> get done => _done.future;
+  int _pendingBytes = 0;
+  bool _policyViolated = false;
 
   void start() {
     () async {
@@ -240,14 +252,30 @@ class _Outgoing {
               )
             : await Socket.connect(peer.host, peer.port);
         _socket = s;
-        _parser.onStart = _onStart;
-        _parser.onElement = _onElement;
+        _parser.onStart = (root) {
+          _pendingBytes -= root.toString().length;
+          if (_pendingBytes < 0) _pendingBytes = 0;
+          _onStart(root);
+        };
+        _parser.onElement = (el) {
+          _pendingBytes -= el.toString().length;
+          if (_pendingBytes < 0) _pendingBytes = 0;
+          _onElement(el);
+        };
         _parser.onError = (e) {};
         s.listen(
           (b) {
+            if (_policyViolated) return;
             try {
+              _pendingBytes += b.length;
               _parser.write(utf8.decode(b));
             } catch (_) {}
+            if (_pendingBytes > maxStanzaSize) {
+              _policyViolated = true;
+              _sendStreamError(s, 'policy-violation',
+                  'stanza exceeds maximum size of $maxStanzaSize chars');
+              _markDone();
+            }
           },
           onDone: _markDone,
           onError: (_) => _markDone(),
@@ -364,6 +392,7 @@ class _Incoming {
     required this.peers,
     required this.socket,
     required this.onStanza,
+    required this.maxStanzaSize,
   });
 
   final String localDomain;
@@ -371,23 +400,42 @@ class _Incoming {
   final Map<String, S2SPeer> peers;
   final Socket socket;
   final void Function(Element stanza, JID from) onStanza;
+  final int maxStanzaSize;
 
   final Parser _parser = Parser();
   late final String _streamId;
   String? _authenticatedAs;
   final Completer<void> _done = Completer<void>();
   Future<void> get done => _done.future;
+  int _pendingBytes = 0;
+  bool _policyViolated = false;
 
   void start() {
     _streamId = 's2s-${DateTime.now().microsecondsSinceEpoch}';
-    _parser.onStart = _onStart;
-    _parser.onElement = _onElement;
+    _parser.onStart = (root) {
+      _pendingBytes -= root.toString().length;
+      if (_pendingBytes < 0) _pendingBytes = 0;
+      _onStart(root);
+    };
+    _parser.onElement = (el) {
+      _pendingBytes -= el.toString().length;
+      if (_pendingBytes < 0) _pendingBytes = 0;
+      _onElement(el);
+    };
     _parser.onError = (e) {};
     socket.listen(
       (b) {
+        if (_policyViolated) return;
         try {
+          _pendingBytes += b.length;
           _parser.write(utf8.decode(b));
         } catch (_) {}
+        if (_pendingBytes > maxStanzaSize) {
+          _policyViolated = true;
+          _sendStreamError(socket, 'policy-violation',
+              'stanza exceeds maximum size of $maxStanzaSize chars');
+          _markDone();
+        }
       },
       onDone: _markDone,
       onError: (_) => _markDone(),
@@ -573,6 +621,21 @@ class _Incoming {
   void _markDone() {
     if (!_done.isCompleted) _done.complete();
   }
+}
+
+/// Write a best-effort `<stream:error><condition/><text/></stream:error>`
+/// followed by `</stream:stream>` on [s]. Swallows IO errors — the
+/// caller is closing the socket anyway.
+void _sendStreamError(Socket s, String condition, String text) {
+  try {
+    final body = '<stream:error>'
+        '<$condition xmlns="urn:ietf:params:xml:ns:xmpp-streams"/>'
+        '<text xmlns="urn:ietf:params:xml:ns:xmpp-streams" xml:lang="en">'
+        '$text</text>'
+        '</stream:error>'
+        '</stream:stream>';
+    s.add(utf8.encode(body));
+  } catch (_) {}
 }
 
 /// One-shot verify-out: open a fresh socket to [peer], stream-up, send

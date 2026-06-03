@@ -221,8 +221,11 @@ class ServerStream {
   // -- inbound -------------------------------------------------------------
 
   Future<void> _onClientHeader(Element clientRoot) async {
-    // The stream header has been fully consumed by the parser.
-    _pendingBytes = 0;
+    // Header consumed — subtract its approximate size so leftover bytes
+    // in the same chunk (a malicious client may coalesce a giant body
+    // behind the header) remain counted toward the in-flight cap.
+    _pendingBytes -= clientRoot.toString().length;
+    if (_pendingBytes < 0) _pendingBytes = 0;
     // Always emit our response `<stream:stream>` first so any error we
     // raise has a properly opened stream context (RFC 6120 §4.9.1.1).
     final hdr = Element('stream:stream', {
