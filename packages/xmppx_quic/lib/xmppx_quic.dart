@@ -7,4 +7,5 @@ export 'src/quic_udp_socket.dart';
 export 'src/discover.dart';
 export 'src/xmpp_quic_client.dart';
 export 'src/xmpp_quic_server.dart';
+export 'src/xmpp_quic_s2s_server.dart';
 export 'src/xmpp_quic_stream.dart';

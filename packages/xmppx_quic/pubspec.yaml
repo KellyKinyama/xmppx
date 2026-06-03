@@ -23,6 +23,7 @@ dependencies:
   xmppx_server: any
   xmppx_xml: any
   xmppx_reconnect: any
+  xmppx_s2s: any
 
 dev_dependencies:
   test: ^1.25.0
