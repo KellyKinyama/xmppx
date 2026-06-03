@@ -95,6 +95,8 @@ class Server {
     List<AdHocCommand>? adHocCommands,
     this.inBandRegistration = false,
     this.maxStanzaSize = 262144,
+    this.maxConnections = 2000,
+    this.maxConnectionsPerIp = 50,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
        vcardStore = vcardStore ?? VCardStore.inMemory(),
@@ -142,6 +144,20 @@ class Server {
   /// yet emitting a complete stanza; benign chat traffic stays well
   /// below the default 256 KB.
   final int maxStanzaSize;
+  /// Hard cap on total concurrent client connections across all IPs.
+  /// Excess accepts are dropped (socket destroyed) and emitted via the
+  /// `rate-limit` event. Counts the live socket only — not yet-bound
+  /// resources — because the goal is to bound RAM/FD usage.
+  final int maxConnections;
+  /// Hard cap on concurrent client connections from a single peer IP.
+  /// Same drop-on-exceed semantics as [maxConnections]. Default 50 is
+  /// generous enough to survive shared NAT (e.g. a phone carrier CGNAT
+  /// pool reconnecting after a network blip) without breaking real
+  /// users while still stopping a single host from exhausting FDs.
+  final int maxConnectionsPerIp;
+
+  final Map<String, int> _connsByIp = {};
+  int _conns = 0;
   final String _identityName;
   final String _identityCategory;
   final String _identityType;
@@ -289,6 +305,26 @@ class Server {
   }
 
   void _onSocket(Socket socket) {
+    final ip = socket.remoteAddress.address;
+    if (_conns >= maxConnections ||
+        (_connsByIp[ip] ?? 0) >= maxConnectionsPerIp) {
+      events.emit('rate-limit', ip);
+      try {
+        socket.destroy();
+      } catch (_) {}
+      return;
+    }
+    _conns++;
+    _connsByIp[ip] = (_connsByIp[ip] ?? 0) + 1;
+    socket.done.whenComplete(() {
+      _conns--;
+      final n = (_connsByIp[ip] ?? 1) - 1;
+      if (n <= 0) {
+        _connsByIp.remove(ip);
+      } else {
+        _connsByIp[ip] = n;
+      }
+    });
     socket.setOption(SocketOption.tcpNoDelay, true);
     acceptTransport(TcpTransport.fromSocket(socket));
   }

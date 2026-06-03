@@ -69,6 +69,8 @@ class S2SManager {
     required this.server,
     required this.secret,
     this.maxStanzaSize = 262144,
+    this.maxConnections = 500,
+    this.maxConnectionsPerIp = 20,
   }) {
     server.remoteRouter = _onOutbound;
   }
@@ -80,6 +82,15 @@ class S2SManager {
   /// (RFC 6120 §4.9.3.14). Applied to both inbound and outbound
   /// peer streams.
   final int maxStanzaSize;
+  /// Hard cap on total concurrent inbound s2s peer connections.
+  final int maxConnections;
+  /// Hard cap on concurrent inbound s2s peer connections from a
+  /// single source IP. s2s peers commonly run only one connection per
+  /// direction so the default 20 is already generous.
+  final int maxConnectionsPerIp;
+
+  final Map<String, int> _connsByIp = {};
+  int _conns = 0;
   String get domain => server.domain;
 
   final Map<String, S2SPeer> _peers = {};
@@ -199,6 +210,26 @@ class S2SManager {
   // -- inbound ----------------------------------------------------------
 
   void _onAccept(Socket socket) {
+    final ip = socket.remoteAddress.address;
+    if (_conns >= maxConnections ||
+        (_connsByIp[ip] ?? 0) >= maxConnectionsPerIp) {
+      server.events.emit('s2s-rate-limit', ip);
+      try {
+        socket.destroy();
+      } catch (_) {}
+      return;
+    }
+    _conns++;
+    _connsByIp[ip] = (_connsByIp[ip] ?? 0) + 1;
+    socket.done.whenComplete(() {
+      _conns--;
+      final n = (_connsByIp[ip] ?? 1) - 1;
+      if (n <= 0) {
+        _connsByIp.remove(ip);
+      } else {
+        _connsByIp[ip] = n;
+      }
+    });
     final inc = _Incoming(
       localDomain: domain,
       secret: secret,
