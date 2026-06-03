@@ -101,6 +101,8 @@ class Server {
     this.authFailureWindow = const Duration(minutes: 1),
     this.maxAcceptsPerIp = 60,
     this.acceptWindow = const Duration(minutes: 1),
+    this.smAckRequestInterval = Duration.zero,
+    this.smAckTimeout = const Duration(seconds: 30),
     this.redirectPolicy,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
@@ -178,6 +180,13 @@ class Server {
   /// reconnecting after network blips but stops accept-flood DoS.
   final int maxAcceptsPerIp;
   final Duration acceptWindow;
+  /// XEP-0198 server-side ack-request scheduler (C27). When > 0 the
+  /// server periodically sends `<r/>` after a client enables SM and
+  /// tears the stream down with `<connection-timeout/>` if no `<a/>`
+  /// arrives within [smAckTimeout]. Zero (default) disables the
+  /// scheduler — clients still drive SM on their own via `<r/>`.
+  final Duration smAckRequestInterval;
+  final Duration smAckTimeout;
 
   /// RFC 6120 §4.9.3.16 server-side `see-other-host` issuance.
   /// Invoked once per accepted client stream with the resolved client
@@ -445,6 +454,8 @@ class Server {
       recordAuthFailure:
           clientIp == null ? null : () => _recordAuthFailureForIp(clientIp),
       redirectTo: redirectPolicy?.call(clientIp),
+      smAckRequestInterval: smAckRequestInterval,
+      smAckTimeout: smAckTimeout,
     );
     stream.events.on('online', (Object? j, [Object? _]) {
       if (j is JID) {

@@ -84,6 +84,8 @@ class ServerStream {
     bool Function()? authAllowed,
     void Function()? recordAuthFailure,
     String? redirectTo,
+    Duration smAckRequestInterval = Duration.zero,
+    Duration smAckTimeout = const Duration(seconds: 30),
   }) : _ns = namespace,
        _onStanza = onStanza,
        _tlsContext = tlsContext,
@@ -94,7 +96,9 @@ class ServerStream {
        _maxStanzaSize = maxStanzaSize,
        _authAllowed = authAllowed,
        _recordAuthFailure = recordAuthFailure,
-       _redirectTo = redirectTo {
+       _redirectTo = redirectTo,
+       _smAckRequestInterval = smAckRequestInterval,
+       _smAckTimeout = smAckTimeout {
     _attach();
   }
 
@@ -137,6 +141,14 @@ class ServerStream {
   bool _smResumable = false;
   final List<({int seq, Element el})> _smUnacked = [];
   static const int _smMod = 0x100000000;
+  /// XEP-0198 server-side ack-request scheduler (C27). When > 0 the
+  /// server periodically sends `<r/>` after SM is enabled, and tears
+  /// the stream down with `<connection-timeout/>` if no `<a/>` arrives
+  /// within `_smAckTimeout`. Zero disables (default; opt-in).
+  final Duration _smAckRequestInterval;
+  final Duration _smAckTimeout;
+  Timer? _smPingTimer;
+  Timer? _smAckDeadline;
   bool get smEnabled => _smEnabled;
   bool get smResumable => _smResumable;
   String? get smId => _smId;
@@ -756,6 +768,7 @@ class ServerStream {
     }
     _onResumed?.call(old, this);
     events.emit('resumed', _boundJid);
+    _smStartScheduler();
   }
 
   Future<void> _sendResumeFailure(
@@ -818,6 +831,7 @@ class ServerStream {
       if (_smResumable) 'max': '600',
     });
     unawaited(_send(enabled));
+    _smStartScheduler();
   }
 
   void _smRespondAck() {
@@ -847,6 +861,43 @@ class ServerStream {
       _smUnacked.removeRange(0, delta);
       _smLastAckedH = h;
     }
+    _smAckDeadline?.cancel();
+    _smAckDeadline = null;
+  }
+
+  void _smStartScheduler() {
+    if (_smAckRequestInterval <= Duration.zero) return;
+    _smPingTimer?.cancel();
+    _smPingTimer = Timer.periodic(_smAckRequestInterval, (_) {
+      _smSendPing();
+    });
+  }
+
+  void _smSendPing() {
+    if (!_smEnabled ||
+        _state == ServerStreamState.closing ||
+        _state == ServerStreamState.closed) {
+      return;
+    }
+    unawaited(_send(Element('r', {'xmlns': _nsSm3})));
+    // Arm the deadline once; subsequent periodic pings must NOT reset it,
+    // otherwise the timeout would slide forever as long as the scheduler
+    // keeps ticking. Only the client's <a/> (in _smHandleAck) clears it.
+    if (_smAckDeadline != null) return;
+    _smAckDeadline = Timer(_smAckTimeout, () {
+      if (_state == ServerStreamState.closing ||
+          _state == ServerStreamState.closed) {
+        return;
+      }
+      unawaited(_streamErrorAndClose('connection-timeout'));
+    });
+  }
+
+  void _smStopScheduler() {
+    _smPingTimer?.cancel();
+    _smPingTimer = null;
+    _smAckDeadline?.cancel();
+    _smAckDeadline = null;
   }
 
   // -- outbound API --------------------------------------------------------
@@ -1038,6 +1089,7 @@ class ServerStream {
   }
 
   void _onTransportDone() {
+    _smStopScheduler();
     if (_smEnabled && _smResumable && _boundJid != null && _smId != null) {
       // Park as resumable instead of tearing down.
       events.emit('resumable', _smId);
@@ -1054,6 +1106,7 @@ class ServerStream {
       return;
     }
     _setState(ServerStreamState.closing);
+    _smStopScheduler();
     try {
       await _writeRaw('</stream:stream>');
     } catch (_) {
