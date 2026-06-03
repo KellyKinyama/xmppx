@@ -479,7 +479,7 @@ class ServerStream {
     }
     final user = parts[1];
     final pass = parts[2];
-    if (!userStore.authenticatePlain(
+    if (!await userStore.authenticatePlain(
       user: user,
       password: pass,
       domain: domain,
@@ -601,7 +601,7 @@ class ServerStream {
           await _sasl2Failure('malformed-request');
           return;
         }
-        if (!userStore.authenticatePlain(
+        if (!await userStore.authenticatePlain(
           user: parts[1],
           password: parts[2],
           domain: domain,

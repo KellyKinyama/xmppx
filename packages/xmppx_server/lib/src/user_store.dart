@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
 /// Pluggable credential store. Today: in-memory PLAIN only.
 abstract class UserStore {
   /// Return true iff [user]@[domain] authenticates with [password] via PLAIN.
-  bool authenticatePlain({
+  ///
+  /// May return synchronously (in-memory / SQLite) or asynchronously
+  /// (LDAP, REST callout). Callers must always `await` the result.
+  FutureOr<bool> authenticatePlain({
     required String user,
     required String password,
     required String domain,

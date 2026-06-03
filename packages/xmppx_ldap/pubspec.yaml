@@ -1,0 +1,16 @@
+name: xmppx_ldap
+description: LDAPv3 simple-bind authentication adapter for xmppx_server (UserStore implementation).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_server: any
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
