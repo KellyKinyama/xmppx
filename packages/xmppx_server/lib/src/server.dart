@@ -97,6 +97,8 @@ class Server {
     this.maxStanzaSize = 262144,
     this.maxConnections = 2000,
     this.maxConnectionsPerIp = 50,
+    this.maxAuthFailuresPerIp = 10,
+    this.authFailureWindow = const Duration(minutes: 1),
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
        vcardStore = vcardStore ?? VCardStore.inMemory(),
@@ -156,8 +158,17 @@ class Server {
   /// users while still stopping a single host from exhausting FDs.
   final int maxConnectionsPerIp;
 
+  /// Max failed SASL attempts allowed from a single source IP within
+  /// [authFailureWindow] before further SASL is short-circuited with
+  /// `<not-authorized/>` + `<stream:error><policy-violation/>`.
+  /// Defaults to 10/minute — generous enough for fat-fingered users on
+  /// a shared NAT but tight enough to make password-spray expensive.
+  final int maxAuthFailuresPerIp;
+  final Duration authFailureWindow;
+
   final Map<String, int> _connsByIp = {};
   int _conns = 0;
+  final Map<String, List<DateTime>> _authFailuresByIp = {};
   final String _identityName;
   final String _identityCategory;
   final String _identityType;
@@ -326,7 +337,27 @@ class Server {
       }
     });
     socket.setOption(SocketOption.tcpNoDelay, true);
-    acceptTransport(TcpTransport.fromSocket(socket));
+    acceptTransport(TcpTransport.fromSocket(socket), clientIp: ip);
+  }
+
+  bool _ipAuthAllowed(String ip) {
+    final list = _authFailuresByIp[ip];
+    if (list == null) return true;
+    final cutoff = DateTime.now().subtract(authFailureWindow);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    if (list.isEmpty) _authFailuresByIp.remove(ip);
+    return list.length < maxAuthFailuresPerIp;
+  }
+
+  void _recordAuthFailureForIp(String ip) {
+    final now = DateTime.now();
+    final cutoff = now.subtract(authFailureWindow);
+    final list = _authFailuresByIp.putIfAbsent(ip, () => <DateTime>[]);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    list.add(now);
+    if (list.length >= maxAuthFailuresPerIp) {
+      events.emit('auth-throttle', ip);
+    }
   }
 
   /// Hook invoked from `_routeUnicast` when a stanza's recipient is on a
@@ -345,7 +376,7 @@ class Server {
   /// Attach an externally-created [Transport] (e.g. WebSocket bridge) as a
   /// new client session, with the same routing / SM / resumption wiring as
   /// a freshly-accepted TCP socket.
-  ServerStream acceptTransport(Transport transport) {
+  ServerStream acceptTransport(Transport transport, {String? clientIp}) {
     final stream = ServerStream(
       transport: transport,
       domain: domain,
@@ -357,6 +388,9 @@ class Server {
       resumeLookup: _lookupResumable,
       onResumed: _onResumed,
       maxStanzaSize: maxStanzaSize,
+      authAllowed: clientIp == null ? null : () => _ipAuthAllowed(clientIp),
+      recordAuthFailure:
+          clientIp == null ? null : () => _recordAuthFailureForIp(clientIp),
     );
     stream.events.on('online', (Object? j, [Object? _]) {
       if (j is JID) {

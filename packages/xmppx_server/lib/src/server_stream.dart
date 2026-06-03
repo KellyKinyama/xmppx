@@ -81,6 +81,8 @@ class ServerStream {
     ResumeLookup? resumeLookup,
     ResumeAdopted? onResumed,
     int maxStanzaSize = 262144,
+    bool Function()? authAllowed,
+    void Function()? recordAuthFailure,
   }) : _ns = namespace,
        _onStanza = onStanza,
        _tlsContext = tlsContext,
@@ -88,7 +90,9 @@ class ServerStream {
        _inBandRegistration = inBandRegistration,
        _resumeLookup = resumeLookup,
        _onResumed = onResumed,
-       _maxStanzaSize = maxStanzaSize {
+       _maxStanzaSize = maxStanzaSize,
+       _authAllowed = authAllowed,
+       _recordAuthFailure = recordAuthFailure {
     _attach();
   }
 
@@ -102,6 +106,8 @@ class ServerStream {
   final ResumeLookup? _resumeLookup;
   final ResumeAdopted? _onResumed;
   final int _maxStanzaSize;
+  final bool Function()? _authAllowed;
+  final void Function()? _recordAuthFailure;
   int _pendingBytes = 0;
   StanzaRouteFn? _onStanza;
   set onStanza(StanzaRouteFn fn) => _onStanza = fn;
@@ -326,10 +332,22 @@ class ServerStream {
     // XEP-0388 SASL2: single-round auth + inline XEP-0386 Bind 2 + XEP-0484
     // FAST token issuance / consumption. Detected by the sasl:2 namespace.
     if (el.isA('authenticate', _nsSasl2)) {
+      if (_authAllowed != null && !_authAllowed()) {
+        await _sasl2Failure('not-authorized');
+        await _streamErrorAndClose('policy-violation',
+            text: 'too many failed authentication attempts');
+        return;
+      }
       await _handleSasl2Authenticate(el);
       return;
     }
     if (el.isA('auth', _nsSasl)) {
+      if (_authAllowed != null && !_authAllowed()) {
+        await _saslFailure('not-authorized');
+        await _streamErrorAndClose('policy-violation',
+            text: 'too many failed authentication attempts');
+        return;
+      }
       await _handleSaslAuth(el);
       return;
     }
@@ -639,6 +657,9 @@ class ServerStream {
   }
 
   Future<void> _sasl2Failure(String condition) async {
+    if (condition == 'not-authorized') {
+      _recordAuthFailure?.call();
+    }
     final f = Element('failure', {'xmlns': _nsSasl2});
     f.c(condition);
     await _send(f);
@@ -935,6 +956,9 @@ class ServerStream {
   }
 
   Future<void> _saslFailure(String condition) async {
+    if (condition == 'not-authorized') {
+      _recordAuthFailure?.call();
+    }
     final f = Element('failure', {'xmlns': _nsSasl});
     f.c(condition);
     await _send(f);
