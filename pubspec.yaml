@@ -30,3 +30,4 @@ workspace:
   - packages/xmppx_sasl_anonymous
   - packages/xmppx_uri
   - packages/xmppx_time
+  - packages/xmppx_debug
