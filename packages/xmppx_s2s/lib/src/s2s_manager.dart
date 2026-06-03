@@ -74,6 +74,8 @@ class S2SManager {
     this.maxStanzaSize = 262144,
     this.maxConnections = 500,
     this.maxConnectionsPerIp = 20,
+    this.maxAcceptsPerIp = 30,
+    this.acceptWindow = const Duration(minutes: 1),
     SrvResolver? srvResolver,
     SecurityContext? defaultClientContext,
     bool Function(X509Certificate)? defaultOnBadCertificate,
@@ -111,8 +113,18 @@ class S2SManager {
   /// single source IP. s2s peers commonly run only one connection per
   /// direction so the default 20 is already generous.
   final int maxConnectionsPerIp;
+  /// Max TCP accepts from a single peer IP within [acceptWindow]
+  /// before further accepts are short-circuited (destroy +
+  /// `s2s-accept-rate-limit` event). Complements [maxConnectionsPerIp]
+  /// (concurrency cap, which a fast reconnect loop can flap through).
+  /// Sliding-window count, same shape as the c2s accept throttle
+  /// (C24). Default 30/minute is generous for a legitimate peer
+  /// reconnecting after a network blip but stops accept-flood DoS.
+  final int maxAcceptsPerIp;
+  final Duration acceptWindow;
 
   final Map<String, int> _connsByIp = {};
+  final Map<String, List<DateTime>> _acceptsByIp = {};
   int _conns = 0;
 
   /// Optional DNS SRV resolver used to auto-discover peer endpoints
@@ -372,6 +384,13 @@ class S2SManager {
 
   void _onAccept(Socket socket) {
     final ip = socket.remoteAddress.address;
+    if (!_ipAcceptAllowed(ip)) {
+      server.events.emit('s2s-accept-rate-limit', ip);
+      try {
+        socket.destroy();
+      } catch (_) {}
+      return;
+    }
     if (_conns >= maxConnections ||
         (_connsByIp[ip] ?? 0) >= maxConnectionsPerIp) {
       server.events.emit('s2s-rate-limit', ip);
@@ -380,6 +399,7 @@ class S2SManager {
       } catch (_) {}
       return;
     }
+    _recordAcceptForIp(ip);
     _conns++;
     _connsByIp[ip] = (_connsByIp[ip] ?? 0) + 1;
     socket.done.whenComplete(() {
@@ -404,6 +424,26 @@ class S2SManager {
     _incoming.add(inc);
     inc.done.whenComplete(() => _incoming.remove(inc));
     inc.start();
+  }
+
+  bool _ipAcceptAllowed(String ip) {
+    final list = _acceptsByIp[ip];
+    if (list == null) return true;
+    final cutoff = DateTime.now().subtract(acceptWindow);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    if (list.isEmpty) {
+      _acceptsByIp.remove(ip);
+      return true;
+    }
+    return list.length < maxAcceptsPerIp;
+  }
+
+  void _recordAcceptForIp(String ip) {
+    final now = DateTime.now();
+    final cutoff = now.subtract(acceptWindow);
+    final list = _acceptsByIp.putIfAbsent(ip, () => <DateTime>[]);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    list.add(now);
   }
 }
 
