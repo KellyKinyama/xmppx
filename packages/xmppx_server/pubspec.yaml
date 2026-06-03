@@ -11,6 +11,7 @@ resolution: workspace
 dependencies:
   xmppx_connection: any
   xmppx_connection_tcp: any
+  xmppx_error: any
   xmppx_events: any
   xmppx_id: any
   xmppx_jid: any

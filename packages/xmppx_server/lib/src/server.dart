@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:xmppx_connection/xmppx_connection.dart';
 import 'package:xmppx_connection_tcp/xmppx_connection_tcp.dart';
+import 'package:xmppx_error/xmppx_error.dart' show stanzaErrorReply;
 import 'package:xmppx_events/xmppx_events.dart';
 import 'package:xmppx_jid/xmppx_jid.dart';
 import 'package:xmppx_xml/xmppx_xml.dart';
@@ -1732,31 +1733,23 @@ class Server {
   }
 
   void _bounceBlocked(JID sender, Element stanza) {
-    final id = stanza.attrs['id'] ?? '';
-    final to = stanza.attrs['to'] ?? domain;
-    final err = Element(stanza.name, {
-      'type': 'error',
-      'id': id,
-      'from': to,
-      'to': sender.toString(),
-    });
-    final e = err.c('error', {'type': 'cancel'});
-    e.c('not-acceptable', {'xmlns': nsStanzas});
-    e.c('blocked', {'xmlns': nsBlockingErrors});
+    final err = stanzaErrorReply(
+      stanza,
+      'not-acceptable',
+      'cancel',
+      from: stanza.attrs['to'] ?? domain,
+      application: Element('blocked', {'xmlns': nsBlockingErrors}),
+    );
     _deliverToJid(sender, err);
   }
 
   void _bounceServiceUnavailable(JID sender, Element stanza) {
-    final id = stanza.attrs['id'] ?? '';
-    final to = stanza.attrs['to'] ?? domain;
-    final err = Element(stanza.name, {
-      'type': 'error',
-      'id': id,
-      'from': to,
-      'to': sender.toString(),
-    });
-    final e = err.c('error', {'type': 'cancel'});
-    e.c('service-unavailable', {'xmlns': nsStanzas});
+    final err = stanzaErrorReply(
+      stanza,
+      'service-unavailable',
+      'cancel',
+      from: stanza.attrs['to'] ?? domain,
+    );
     _deliverToJid(sender, err);
   }
 
@@ -1765,16 +1758,12 @@ class Server {
       events.emit('drop', stanza);
       return;
     }
-    final id = stanza.attrs['id'] ?? '';
-    final to = stanza.attrs['to'] ?? '';
-    final err = Element(stanza.name, {
-      'type': 'error',
-      'id': id,
-      'from': to,
-      'to': sender.toString(),
-    });
-    final e = err.c('error', {'type': 'cancel'});
-    e.c('remote-server-not-found', {'xmlns': nsStanzas});
+    final err = stanzaErrorReply(
+      stanza,
+      'remote-server-not-found',
+      'cancel',
+      from: stanza.attrs['to'] ?? domain,
+    );
     _deliverToJid(sender, err);
   }
 
