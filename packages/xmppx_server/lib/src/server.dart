@@ -99,6 +99,7 @@ class Server {
     this.maxConnectionsPerIp = 50,
     this.maxAuthFailuresPerIp = 10,
     this.authFailureWindow = const Duration(minutes: 1),
+    this.redirectPolicy,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
        vcardStore = vcardStore ?? VCardStore.inMemory(),
@@ -165,6 +166,17 @@ class Server {
   /// a shared NAT but tight enough to make password-spray expensive.
   final int maxAuthFailuresPerIp;
   final Duration authFailureWindow;
+
+  /// RFC 6120 §4.9.3.16 server-side `see-other-host` issuance.
+  /// Invoked once per accepted client stream with the resolved client
+  /// IP (or `null` for non-TCP transports). Returning a non-empty
+  /// authority (`host` or `host:port`) causes the server to send
+  /// `<stream:error><see-other-host>AUTH</see-other-host></stream:error>`
+  /// immediately after the response stream header and close the
+  /// connection. Returning `null` (the default `redirectPolicy == null`
+  /// case) keeps the normal accept path. Typical uses: global
+  /// maintenance redirect, load-balancing handoff, geo routing.
+  final String? Function(String? clientIp)? redirectPolicy;
 
   final Map<String, int> _connsByIp = {};
   int _conns = 0;
@@ -391,6 +403,7 @@ class Server {
       authAllowed: clientIp == null ? null : () => _ipAuthAllowed(clientIp),
       recordAuthFailure:
           clientIp == null ? null : () => _recordAuthFailureForIp(clientIp),
+      redirectTo: redirectPolicy?.call(clientIp),
     );
     stream.events.on('online', (Object? j, [Object? _]) {
       if (j is JID) {

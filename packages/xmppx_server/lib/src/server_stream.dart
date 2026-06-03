@@ -83,6 +83,7 @@ class ServerStream {
     int maxStanzaSize = 262144,
     bool Function()? authAllowed,
     void Function()? recordAuthFailure,
+    String? redirectTo,
   }) : _ns = namespace,
        _onStanza = onStanza,
        _tlsContext = tlsContext,
@@ -92,7 +93,8 @@ class ServerStream {
        _onResumed = onResumed,
        _maxStanzaSize = maxStanzaSize,
        _authAllowed = authAllowed,
-       _recordAuthFailure = recordAuthFailure {
+       _recordAuthFailure = recordAuthFailure,
+       _redirectTo = redirectTo {
     _attach();
   }
 
@@ -108,6 +110,7 @@ class ServerStream {
   final int _maxStanzaSize;
   final bool Function()? _authAllowed;
   final void Function()? _recordAuthFailure;
+  final String? _redirectTo;
   int _pendingBytes = 0;
   StanzaRouteFn? _onStanza;
   set onStanza(StanzaRouteFn fn) => _onStanza = fn;
@@ -243,6 +246,15 @@ class ServerStream {
     });
     _outRoot = hdr;
     await _writeRaw("<?xml version='1.0'?>${hdr.openTag()}");
+
+    // RFC 6120 §4.9.3.16: if configured, redirect every new stream to
+    // another host BEFORE any further policy checks. The condition
+    // element's text carries the new authority (`host` or `host:port`).
+    if (_redirectTo != null && _redirectTo.isNotEmpty) {
+      await _streamErrorAndClose('see-other-host',
+          conditionText: _redirectTo);
+      return;
+    }
 
     final to = clientRoot.attrs['to'];
     if (to != null && to.isNotEmpty && to != domain) {
@@ -967,10 +979,15 @@ class ServerStream {
   Future<void> _streamErrorAndClose(
     String condition, {
     String? text,
+    String? conditionText,
     Element? application,
   }) async {
     final err = Element('stream:error');
-    err.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams'});
+    final cond =
+        err.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams'});
+    if (conditionText != null && conditionText.isNotEmpty) {
+      cond.t(conditionText);
+    }
     if (text != null && text.isNotEmpty) {
       err
           .c('text', {

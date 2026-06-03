@@ -127,10 +127,10 @@ void main() {
 
     test('Client.connectTcp rethrows when redirect cap is exhausted',
         () async {
-      // Bind first with a dummy target, then rebind on the SAME port
-      // (SO_REUSEADDR / Windows reuse semantics) pointing at itself —
-      // i.e. every connection gets redirected back to the same port,
-      // forming an infinite loop bounded by maxRedirects.
+      // Self-loop redirector: bind a known port, close it, then re-bind
+      // _RedirectListener on the SAME port pointing at itself. Every
+      // connect gets redirected back to the same port, forming an
+      // infinite loop bounded by maxRedirects.
       final scratch = await ServerSocket.bind('127.0.0.1', 0);
       final selfPort = scratch.port;
       await scratch.close();
@@ -155,6 +155,65 @@ void main() {
           'see-other-host',
         )),
       );
+    });
+
+    test('Server with redirectPolicy emits see-other-host stream-error',
+        () async {
+      final server = Server(
+        domain: 'example.com',
+        userStore: UserStore.inMemory({'alice': 'correct'}),
+        redirectPolicy: (_) => 'other.example.com:5223',
+      );
+      await server.listen(host: '127.0.0.1', port: 0);
+      addTearDown(server.close);
+
+      final c = await Client.tcp(host: '127.0.0.1', port: server.port);
+      addTearDown(() => c.stop(timeout: const Duration(milliseconds: 200)));
+
+      Object? err;
+      try {
+        await c
+            .start(jid: parseJid('alice@example.com'), password: 'correct')
+            .timeout(const Duration(seconds: 3));
+      } catch (e) {
+        err = e;
+      }
+      expect(err, isA<StreamError>());
+      final se = err as StreamError;
+      expect(se.condition, 'see-other-host');
+      expect(se.seeOtherHost,
+          equals((host: 'other.example.com', port: 5223)));
+    });
+
+    test('Client.connectTcp follows a Server redirectPolicy to a real server',
+        () async {
+      // Real server alice/correct.
+      final real = Server(
+        domain: 'example.com',
+        userStore: UserStore.inMemory({'alice': 'correct'}),
+      );
+      await real.listen(host: '127.0.0.1', port: 0);
+      addTearDown(real.close);
+
+      // Redirector: a full Server with redirectPolicy pointing at `real`.
+      final redirector = Server(
+        domain: 'example.com',
+        userStore: UserStore.inMemory(const {}),
+        redirectPolicy: (_) => '127.0.0.1:${real.port}',
+      );
+      await redirector.listen(host: '127.0.0.1', port: 0);
+      addTearDown(redirector.close);
+
+      final client = await Client.connectTcp(
+        host: '127.0.0.1',
+        port: redirector.port,
+        jid: parseJid('alice@example.com'),
+        password: 'correct',
+      ).timeout(const Duration(seconds: 5));
+      addTearDown(
+        () => client.stop(timeout: const Duration(milliseconds: 500)),
+      );
+      expect(client.connection.jid?.local, 'alice');
     });
   });
 }
