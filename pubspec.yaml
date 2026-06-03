@@ -26,3 +26,4 @@ workspace:
   - packages/xmppx_bosh
   - packages/xmppx_s2s
   - packages/xmppx_reconnect
+  - packages/xmppx_component_core

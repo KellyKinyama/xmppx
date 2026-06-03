@@ -1,0 +1,19 @@
+name: xmppx_component_core
+description: XEP-0114 Jabber Component Protocol — client-side handshake (port of @xmpp/component-core).
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  crypto: ^3.0.0
+  xmppx_xml: ^0.0.1
+  xmppx_connection: ^0.0.1
+  xmppx_connection_tcp: ^0.0.1
+  xmppx_events: ^0.0.1
+
+dev_dependencies:
+  test: ^1.25.0
