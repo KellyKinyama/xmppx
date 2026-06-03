@@ -32,6 +32,7 @@ class ScramMechanism extends SaslMechanism {
   late String _clientNonce;
   late String _clientFirstBare;
   String? _serverFirstMessage;
+  // ignore: unused_field  // kept for future RFC 5802 server-signature debugging
   String? _clientFinalNoProof;
   List<int>? _expectedServerSignature;
 

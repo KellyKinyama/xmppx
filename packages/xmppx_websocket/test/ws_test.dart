@@ -122,7 +122,7 @@ void main() {
         'ws://127.0.0.1:$wsPort/xmpp-websocket',
       );
       final alice = Client(connection: Connection(transport: aliceT));
-      final aliceJid = await alice.start(
+      await alice.start(
         jid: JID('alice', 'example.com'),
         password: 'p',
       );

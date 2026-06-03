@@ -1111,7 +1111,6 @@ class Server {
     });
     final out = iq.c('credentials', {'xmlns': nsExtDisco});
     for (final req in credentialsQ.getChildren('service')) {
-      if (req is! Element) continue;
       final host = req.attrs['host'];
       final t = req.attrs['type'];
       final match = _externalServices.firstWhere(
@@ -1531,8 +1530,8 @@ class Server {
     return sha1.convert(bytes).toString();
   }
 
-  /// XEP-0153 §4.1: stamp `<x xmlns='vcard-temp:x:update'><photo>HASH</photo>
-  /// </x>` (empty `<photo/>` if no photo) on outgoing available presence.
+  /// XEP-0153 §4.1: stamp `<x xmlns='vcard-temp:x:update'><photo>HASH</photo></x>`
+  /// (empty `<photo/>` if no photo) on outgoing available presence.
   /// Preserves any update element the client already added.
   void _stampVCardPhoto(Element presence, String bareJid) {
     if (presence.getChild('x', nsVCardUpdate) != null) return;

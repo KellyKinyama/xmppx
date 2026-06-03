@@ -149,6 +149,7 @@ class ScramServerExchange {
   String? _clientNonce;
   String? _clientFirstBare;
   String? _serverFirstMessage;
+  // ignore: unused_field  // SCRAM intermediate kept for future channel-binding work
   List<int>? _saltedPassword;
 
   String? get username => _username;

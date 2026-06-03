@@ -36,7 +36,7 @@ class WebSocketFramingTransport implements Transport {
   final bool _isSecure;
   final StreamController<List<int>> _incoming =
       StreamController<List<int>>();
-  late final StreamSubscription _wsSub;
+  late final StreamSubscription<dynamic> _wsSub;
   final Completer<void> _done = Completer<void>();
 
   @override
