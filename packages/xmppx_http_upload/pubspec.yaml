@@ -1,0 +1,26 @@
+name: xmppx_http_upload
+description: >-
+  XEP-0363 HTTP File Upload component for xmppx. Issues per-upload
+  signed slots in response to `<request xmlns='urn:xmpp:http:upload:0'>`
+  IQs addressed to a configured sub-domain (e.g. `upload.example.com`),
+  and serves the matching PUT/GET endpoints over a stand-alone
+  `HttpServer` (or one shared with BOSH / WebSocket).
+version: 0.0.1
+homepage: https://github.com/xmppx/xmppx
+repository: https://github.com/xmppx/xmppx
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_jid: any
+  xmppx_server: any
+  xmppx_xml: any
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
+  xmppx_client: any

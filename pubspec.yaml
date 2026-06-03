@@ -32,3 +32,4 @@ workspace:
   - packages/xmppx_time
   - packages/xmppx_debug
   - packages/xmppx_quic
+  - packages/xmppx_http_upload

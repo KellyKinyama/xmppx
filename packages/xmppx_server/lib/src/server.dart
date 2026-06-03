@@ -23,6 +23,7 @@ import 'roster_store.dart';
 import 'server_stream.dart';
 import 'user_store.dart';
 import 'vcard_store.dart';
+import 'xmpp_component.dart';
 
 /// XEP-0231 Bits of Binary blob: a small inline binary attachment
 /// addressable by content-id (cid).
@@ -80,6 +81,7 @@ class Server {
     BlockStore? blockStore,
     PendingSubscriptionsStore? pendingSubscriptionsStore,
     MucService? mucService,
+    List<XmppComponent>? components,
     SecurityContext? tlsContext,
     bool tlsRequired = true,
     String identityName = 'xmppx',
@@ -115,6 +117,9 @@ class Server {
        pendingSubscriptionsStore = pendingSubscriptionsStore ??
            PendingSubscriptionsStore.inMemory(),
        mucService = mucService,
+       _components = {
+         for (final c in components ?? const <XmppComponent>[]) c.host: c,
+       },
        tlsContext = tlsContext,
        tlsRequired = tlsRequired,
        _identityName = identityName,
@@ -143,6 +148,7 @@ class Server {
   final BlockStore blockStore;
   final PendingSubscriptionsStore pendingSubscriptionsStore;
   final MucService? mucService;
+  final Map<String, XmppComponent> _components;
   final SecurityContext? tlsContext;
   final bool tlsRequired;
   final bool inBandRegistration;
@@ -603,6 +609,38 @@ class Server {
           }
         }
         if (muc.dispatch(stanza, from, _deliverToJid)) return;
+        if (stanza.name == 'iq') {
+          _replyIqError(
+            from,
+            stanza.attrs['id'] ?? '',
+            'service-unavailable',
+            'cancel',
+          );
+        } else {
+          events.emit('drop', stanza);
+        }
+        return;
+      }
+    }
+
+    // Generic sub-domain components (XEP-0363 upload, etc.).
+    if (to != null && to.isNotEmpty) {
+      final toJid = parseJid(to);
+      final comp = _components[toJid.domain];
+      if (comp != null) {
+        if (stanza.name == 'iq' && stanza.attrs['type'] == 'get') {
+          final di = stanza.getChild('query', nsDiscoInfo);
+          if (di != null) {
+            _replyComponentDiscoInfo(from, stanza, comp);
+            return;
+          }
+          final dit = stanza.getChild('query', nsDiscoItems);
+          if (dit != null) {
+            _replyComponentDiscoItems(from, stanza, comp);
+            return;
+          }
+        }
+        if (comp.dispatch(stanza, from, _deliverToJid)) return;
         if (stanza.name == 'iq') {
           _replyIqError(
             from,
@@ -1602,6 +1640,9 @@ class Server {
       if (muc != null) {
         q.c('item', {'jid': muc.host, 'name': 'Chatrooms'});
       }
+      for (final c in _components.values) {
+        q.c('item', {'jid': c.host});
+      }
     }
     _deliverToJid(to, iq);
   }
@@ -1692,6 +1733,30 @@ class Server {
         q.c('item', {'jid': '${target.bare()}/$occ'});
       }
     }
+    _deliverToJid(requester, reply);
+  }
+
+  void _replyComponentDiscoInfo(JID requester, Element iq, XmppComponent comp) {
+    final id = iq.attrs['id'] ?? '';
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': comp.host,
+      'to': requester.toString(),
+    });
+    reply.appendChild(comp.discoInfoQuery());
+    _deliverToJid(requester, reply);
+  }
+
+  void _replyComponentDiscoItems(JID requester, Element iq, XmppComponent comp) {
+    final id = iq.attrs['id'] ?? '';
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': comp.host,
+      'to': requester.toString(),
+    });
+    reply.c('query', {'xmlns': nsDiscoItems});
     _deliverToJid(requester, reply);
   }
 
