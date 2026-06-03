@@ -7,6 +7,7 @@ import 'package:xmppx_server/xmppx_server.dart';
 import 'package:xmppx_xml/xmppx_xml.dart';
 
 import 'dialback_key.dart';
+import 'srv_resolver.dart';
 
 const String _nsServer = 'jabber:server';
 const String _nsStreams = 'http://etherx.jabber.org/streams';
@@ -71,7 +72,12 @@ class S2SManager {
     this.maxStanzaSize = 262144,
     this.maxConnections = 500,
     this.maxConnectionsPerIp = 20,
-  }) {
+    SrvResolver? srvResolver,
+    SecurityContext? defaultClientContext,
+    bool Function(X509Certificate)? defaultOnBadCertificate,
+  })  : srvResolver = srvResolver ?? UdpSrvResolver(),
+        _defaultClientContext = defaultClientContext,
+        _defaultOnBadCertificate = defaultOnBadCertificate {
     server.remoteRouter = _onOutbound;
   }
 
@@ -91,6 +97,14 @@ class S2SManager {
 
   final Map<String, int> _connsByIp = {};
   int _conns = 0;
+
+  /// Optional DNS SRV resolver used to auto-discover peer endpoints
+  /// for domains not pre-registered via [registerPeer]. Defaults to a
+  /// [UdpSrvResolver] pointed at `1.1.1.1`. Tests can inject a fake.
+  final SrvResolver srvResolver;
+  final SecurityContext? _defaultClientContext;
+  final bool Function(X509Certificate)? _defaultOnBadCertificate;
+  final Map<String, Future<S2SPeer?>> _resolving = {};
   String get domain => server.domain;
 
   final Map<String, S2SPeer> _peers = {};
@@ -164,10 +178,78 @@ class S2SManager {
     final remote = toJid.domain;
     final peer = _peers[remote];
     if (peer == null) {
+      // Try DNS SRV before bouncing. While resolution is in flight
+      // we queue the stanza on a Future so a burst of outbound
+      // stanzas to the same domain only triggers one lookup.
+      unawaited(_resolveAndDeliver(remote, stanza, from));
+      return;
+    }
+    _sendVia(peer, remote, stanza);
+  }
+
+  Future<void> _resolveAndDeliver(
+    String remote,
+    Element stanza,
+    JID from,
+  ) async {
+    final peer =
+        await _resolving.putIfAbsent(remote, () => _resolvePeer(remote));
+    // Clear the in-flight slot so the next lookup re-resolves (TTL
+    // honored by the upstream resolver; we don't cache here).
+    _resolving.remove(remote);
+    if (peer == null) {
       _bounceUnreachable(stanza, from);
       return;
     }
+    _peers[remote] = peer;
+    _sendVia(peer, remote, stanza);
+  }
 
+  /// Look up the peer's preferred direct-TLS endpoint
+  /// (`_xmpps-server._tcp.{remote}`, XEP-0368), then fall back to
+  /// `_xmpp-server._tcp.{remote}` (RFC 6120 §3.2.1), then to an A/AAAA
+  /// record on port 5269. Returns `null` if none resolve.
+  Future<S2SPeer?> _resolvePeer(String remote) async {
+    // 1. Direct TLS (XEP-0368).
+    final tlsRecs =
+        await srvResolver.lookup('_xmpps-server._tcp.$remote');
+    for (final r in tlsRecs) {
+      return S2SPeer(
+        remote,
+        r.target,
+        r.port,
+        tls: true,
+        clientContext: _defaultClientContext,
+        onBadCertificate: _defaultOnBadCertificate,
+      );
+    }
+    // 2. STARTTLS / plain (RFC 6120).
+    final plainRecs =
+        await srvResolver.lookup('_xmpp-server._tcp.$remote');
+    for (final r in plainRecs) {
+      return S2SPeer(
+        remote,
+        r.target,
+        r.port,
+        tls: false,
+      );
+    }
+    // 3. Fallback: A/AAAA on canonical port 5269.
+    try {
+      final addrs = await InternetAddress.lookup(remote);
+      if (addrs.isNotEmpty) {
+        return S2SPeer(
+          remote,
+          remote,
+          5269,
+          tls: false,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  void _sendVia(S2SPeer peer, String remote, Element stanza) {
     var out = _outgoing[remote];
     if (out == null) {
       out = _Outgoing(
