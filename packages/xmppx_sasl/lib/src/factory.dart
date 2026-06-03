@@ -16,6 +16,14 @@ class SaslFactory {
   /// Names of registered mechanisms in registration order.
   List<String> get names => [for (final e in _mechs) e.name];
 
+  /// Remove every registration whose [name] equals [mechName]. No-op if
+  /// the mechanism isn't registered. Useful when a higher-priority
+  /// alternative would be picked otherwise (e.g. testing ANONYMOUS in
+  /// isolation by stripping PLAIN/SCRAM first).
+  void unregister(String mechName) {
+    _mechs.removeWhere((e) => e.name == mechName);
+  }
+
   /// Create the first registered mechanism whose name appears in [allowed].
   SaslMechanism? create(List<String> allowed) {
     for (final e in _mechs) {

@@ -34,9 +34,9 @@ class Client implements SaslEntity {
       send: _middleware.handleOutgoing,
     );
     iqCallee = IqCallee(middleware: _middleware);
-    registerPlain(saslFactory);
-    registerScramSha1(saslFactory);
     registerScramSha256(saslFactory);
+    registerScramSha1(saslFactory);
+    registerPlain(saslFactory);
 
     // Pipe parsed stanzas/nonzas through middleware so SASL & feature
     // handlers see them.
@@ -173,15 +173,14 @@ class Client implements SaslEntity {
       saslFactory: saslFactory,
       entity: this,
       onAuthenticate: (done, mechs, _) async {
-        // Prefer SCRAM-SHA-256 > SCRAM-SHA-1 > PLAIN when offered.
+        // Pick the first mechanism registered on the factory that the
+        // server advertised. Registration order is preference order —
+        // the Client ctor pre-registers SCRAM-SHA-256 > SCRAM-SHA-1 >
+        // PLAIN; callers may add more (e.g. ANONYMOUS) before start().
         String? pick;
-        for (final candidate in const [
-          'SCRAM-SHA-256',
-          'SCRAM-SHA-1',
-          'PLAIN',
-        ]) {
-          if (mechs.contains(candidate)) {
-            pick = candidate;
+        for (final name in saslFactory.names) {
+          if (mechs.contains(name)) {
+            pick = name;
             break;
           }
         }

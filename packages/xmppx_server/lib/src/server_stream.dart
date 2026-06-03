@@ -86,6 +86,7 @@ class ServerStream {
     String? redirectTo,
     Duration smAckRequestInterval = Duration.zero,
     Duration smAckTimeout = const Duration(seconds: 30),
+    bool allowAnonymous = false,
   }) : _ns = namespace,
        _onStanza = onStanza,
        _tlsContext = tlsContext,
@@ -97,6 +98,7 @@ class ServerStream {
        _authAllowed = authAllowed,
        _recordAuthFailure = recordAuthFailure,
        _redirectTo = redirectTo,
+       _allowAnonymous = allowAnonymous,
        _smAckRequestInterval = smAckRequestInterval,
        _smAckTimeout = smAckTimeout {
     _attach();
@@ -115,6 +117,7 @@ class ServerStream {
   final bool Function()? _authAllowed;
   final void Function()? _recordAuthFailure;
   final String? _redirectTo;
+  final bool _allowAnonymous;
   int _pendingBytes = 0;
   StanzaRouteFn? _onStanza;
   set onStanza(StanzaRouteFn fn) => _onStanza = fn;
@@ -437,9 +440,28 @@ class ServerStream {
         await _handleScramClientFirst(payload, scramSha1Algo);
       case 'SCRAM-SHA-256':
         await _handleScramClientFirst(payload, scramSha256Algo);
+      case 'ANONYMOUS':
+        await _handleAnonymous();
       default:
         await _saslFailure('invalid-mechanism');
     }
+  }
+
+  Future<void> _handleAnonymous() async {
+    if (!_allowAnonymous) {
+      await _saslFailure('invalid-mechanism');
+      return;
+    }
+    // RFC 4505 §3: server assigns the identity. Generate a 16-hex-char
+    // random local-part prefixed `anon-` so it's easy to identify in
+    // logs and impossible to collide with a real (XMPP-localpart-valid
+    // but human-chosen) account in any reasonable userStore.
+    final rng = Random.secure();
+    final bytes = List<int>.generate(8, (_) => rng.nextInt(256));
+    final hex = bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    await _saslSuccess('anon-$hex');
   }
 
   Future<void> _handlePlain(String payload) async {
@@ -986,7 +1008,9 @@ class ServerStream {
       mechs.c('mechanism').t('SCRAM-SHA-1');
     }
     mechs.c('mechanism').t('PLAIN');
-    // XEP-0388 SASL2 advertisement, in parallel with the legacy block.
+    if (_allowAnonymous) {
+      mechs.c('mechanism').t('ANONYMOUS');
+    }
     // SCRAM-SHA-* over SASL2 needs multi-round <challenge>/<response>
     // exchange (XEP-0388 §3); not implemented yet, so SASL2 only offers
     // PLAIN + HT-SHA-256-NONE here. Legacy SASL above carries SCRAM.

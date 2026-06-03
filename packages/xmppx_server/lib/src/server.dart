@@ -94,6 +94,7 @@ class Server {
     Map<String, BobBlob>? bobBlobs,
     List<AdHocCommand>? adHocCommands,
     this.inBandRegistration = false,
+    this.allowAnonymous = false,
     this.maxStanzaSize = 262144,
     this.maxConnections = 2000,
     this.maxConnectionsPerIp = 50,
@@ -145,6 +146,7 @@ class Server {
   final SecurityContext? tlsContext;
   final bool tlsRequired;
   final bool inBandRegistration;
+  final bool allowAnonymous;
   /// Soft cap (chars) on a single in-progress XML element before the
   /// connection is killed with `<policy-violation/>`. Counted as the
   /// number of UTF-8-decoded characters buffered by the parser without
@@ -447,6 +449,7 @@ class Server {
       tlsContext: tlsContext,
       tlsRequired: tlsRequired,
       inBandRegistration: inBandRegistration,
+      allowAnonymous: allowAnonymous,
       resumeLookup: _lookupResumable,
       onResumed: _onResumed,
       maxStanzaSize: maxStanzaSize,
