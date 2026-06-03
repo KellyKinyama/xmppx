@@ -148,6 +148,7 @@ class Client implements SaslEntity {
     String? service,
     bool startTls = false,
     bool Function(X509Certificate)? onBadCertificate,
+    bool enableStreamManagement = false,
   }) async {
     final completer = Completer<JID>();
 
@@ -203,6 +204,7 @@ class Client implements SaslEntity {
       resource: _resource == null ? null : () => _resource,
       onBound: (boundJid) {
         _connection.markOnline(boundJid);
+        if (enableStreamManagement) _installStreamManagement();
         if (!completer.isCompleted) completer.complete(boundJid);
         events.emit('online', boundJid);
       },
@@ -263,5 +265,56 @@ class Client implements SaslEntity {
       await _connection.restart();
       return null;
     });
+  }
+
+  // ----- XEP-0198 client-side auto-handler (C28) -----
+  // Opt-in via `Client.start(enableStreamManagement: true)`. Sends
+  // `<enable/>` after bind; counts inbound iq/message/presence; replies
+  // `<a h=N/>` to server `<r/>`. Does NOT implement resumption or
+  // outbound queue/replay yet (that is a follow-up batch). Without this,
+  // the server-side C27 scheduler will tear the connection down for
+  // any client that opted into SM but doesn't ack.
+  static const String _nsSm3 = 'urn:xmpp:sm:3';
+  bool _smEnabled = false;
+  int _smInbound = 0;
+  /// Whether stream-management has been confirmed by the server
+  /// (`<enabled/>` received). Read-only.
+  bool get smEnabled => _smEnabled;
+  /// Count of inbound stanzas (iq/message/presence) received since
+  /// `<enabled/>`. Mirrors what we report in `<a h=N/>`.
+  int get smInbound => _smInbound;
+
+  void _installStreamManagement() {
+    void onElement(Object? raw, [Object? __]) {
+      if (raw is! Element) return;
+      final ns = raw.getNS();
+      if (ns == _nsSm3) {
+        switch (raw.localName) {
+          case 'enabled':
+            _smEnabled = true;
+            _smInbound = 0;
+            return;
+          case 'r':
+            // Reply with current inbound count. Fire-and-forget; the
+            // connection may already be tearing down.
+            unawaited(_connection.send(
+                Element('a', {'xmlns': _nsSm3, 'h': '$_smInbound'})));
+            return;
+          case 'a':
+          case 'failed':
+            return; // no replay/resume yet
+        }
+      }
+      // Count true stanzas only.
+      if (raw.name == 'iq' || raw.name == 'message' || raw.name == 'presence') {
+        _smInbound = (_smInbound + 1) & 0xFFFFFFFF;
+      }
+    }
+
+    _connection.events.on('element', onElement);
+    // Send <enable/> after bind. resume='false' until we implement queue
+    // replay; the server respects the attr per XEP-0198 §3.
+    unawaited(_connection.send(
+        Element('enable', {'xmlns': _nsSm3, 'resume': 'false'})));
   }
 }
