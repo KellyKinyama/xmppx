@@ -18,6 +18,8 @@ dependencies:
   dart_quiche:
     path: ../../../dart-quiche
   xmppx_connection: any
+  xmppx_client: any
+  xmppx_jid: any
 
 dev_dependencies:
   test: ^1.25.0
