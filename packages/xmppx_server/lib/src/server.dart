@@ -435,11 +435,30 @@ class Server {
   /// remote-bound stanzas are bounced as `remote-server-not-found`.
   void Function(Element stanza, JID from)? remoteRouter;
 
+  /// XEP-0357 hook: invoked when a chat/normal message has been enqueued
+  /// in [offlineStore] because the recipient (bare JID `userBare`) has
+  /// no live resources. A push manager assigns this to fan-out push
+  /// notifications to registered app-servers.
+  void Function(String userBare, Element stanza)? onOfflineMessage;
+
+  /// Server-targeted IQ hook: invoked at the top of the server IQ
+  /// dispatcher. Return `true` to claim the IQ (the server will not run
+  /// its built-in handlers). Used by optional packages (push, MIX, ...)
+  /// to graft custom server IQs without modifying this class.
+  bool Function(JID from, String id, Element iq, String type)? extraServerIq;
+
   /// Inject a stanza that arrived from an authenticated peer s2s
   /// connection into the normal local routing pipeline. The s2s manager
   /// must only call this after the peer's `from` domain has been
   /// dialback-verified.
   void routeRemoteInbound(Element stanza, JID from) {
+    _route(stanza, from);
+  }
+
+  /// Inject a stanza into the routing pipeline as if it had arrived from
+  /// [from]. Used by server-side helper components (push, archives, ...)
+  /// to emit stanzas they synthesize on behalf of users or the server.
+  void inject(Element stanza, JID from) {
     _route(stanza, from);
   }
 
@@ -790,6 +809,7 @@ class Server {
           // Archive to sender's archive even though recipient is offline.
           _archiveMessage(stanza, from.bare().toString(), bareKey);
           offlineStore.enqueue(bareKey, stanza);
+          onOfflineMessage?.call(bareKey, stanza);
           events.emit('offline', stanza);
           return;
         }
@@ -989,6 +1009,8 @@ class Server {
       events.emit('drop', iq);
       return;
     }
+
+    if (extraServerIq?.call(from, id, iq, type!) == true) return;
 
     final discoQ = iq.getChild('query', nsDiscoInfo);
     if (discoQ != null && type == 'get') {

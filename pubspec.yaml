@@ -33,3 +33,4 @@ workspace:
   - packages/xmppx_debug
   - packages/xmppx_quic
   - packages/xmppx_http_upload
+  - packages/xmppx_push

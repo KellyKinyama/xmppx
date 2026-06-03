@@ -1,0 +1,25 @@
+name: xmppx_push
+description: >-
+  XEP-0357 Push Notifications for xmppx. Provides a PushManager that
+  records per-user push registrations and fans out push-summary
+  notification stanzas to the registered app-server JID(s) whenever a
+  chat/normal message is enqueued in the recipient's offline store.
+version: 0.0.1
+homepage: https://github.com/xmppx/xmppx
+repository: https://github.com/xmppx/xmppx
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_jid: any
+  xmppx_server: any
+  xmppx_xml: any
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
+  xmppx_client: any
