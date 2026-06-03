@@ -12,6 +12,14 @@ const String _nsServer = 'jabber:server';
 const String _nsStreams = 'http://etherx.jabber.org/streams';
 const String _nsDb = 'jabber:server:dialback';
 const String _nsStanzas = 'urn:ietf:params:xml:ns:xmpp-stanzas';
+const String _nsSasl = 'urn:ietf:params:xml:ns:xmpp-sasl';
+
+/// Extract CN from an OpenSSL-formatted X.509 subject string
+/// (e.g. `CN=a.example,O=Acme`). Returns null if absent.
+String? _subjectCN(String subject) {
+  final m = RegExp(r'CN=([^,/]+)').firstMatch(subject);
+  return m?.group(1)?.trim();
+}
 
 /// A peer the local server knows how to dial out to. In real deployments
 /// the host/port come from DNS SRV lookups; this MVP keeps a static map.
@@ -256,8 +264,20 @@ class _Outgoing {
     }();
   }
 
+  /// True when this connection should attempt SASL EXTERNAL (RFC 6120 §13.8
+  /// + RFC 4422) instead of dialback. Requires direct-TLS plus our own
+  /// client cert so the peer can validate our identity.
+  bool get _useSaslExternal => peer.tls && peer.clientContext != null;
+
   void _onStart(Element root) {
     _streamId = root.attrs['id'];
+    if (_useSaslExternal) {
+      final payload = base64.encode(utf8.encode(localDomain));
+      _socket?.add(utf8.encode(
+        '<auth xmlns="$_nsSasl" mechanism="EXTERNAL">$payload</auth>',
+      ));
+      return;
+    }
     final key = dialbackKey(
       secret,
       receiving: remoteDomain,
@@ -271,6 +291,18 @@ class _Outgoing {
   }
 
   void _onElement(Element el) {
+    if (el.getNS() == _nsSasl) {
+      if (el.localName == 'success') {
+        _authenticated = true;
+        for (final stanza in _queue) {
+          _writeStanza(stanza);
+        }
+        _queue.clear();
+      } else if (el.localName == 'failure') {
+        _markDone();
+      }
+      return;
+    }
     if (el.localName == 'result' && el.getNS() == _nsDb) {
       if (el.attrs['type'] == 'valid') {
         _authenticated = true;
@@ -373,6 +405,10 @@ class _Incoming {
   }
 
   void _onElement(Element el) {
+    if (el.getNS() == _nsSasl && el.localName == 'auth') {
+      _handleSaslAuth(el);
+      return;
+    }
     if (el.getNS() == _nsDb) {
       if (el.localName == 'verify') {
         _handleVerifyRequest(el);
@@ -393,6 +429,48 @@ class _Incoming {
     // peer identity.
     if (fromJid.domain != authedDomain) return;
     onStanza(el, fromJid);
+  }
+
+  /// Inbound `<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism=
+  /// 'EXTERNAL'>BASE64(domain)</auth>` (RFC 6120 §13.8). Valid only when
+  /// the socket is TLS-secured and the peer presented a client cert whose
+  /// CN matches the claimed domain. On success we authenticate this
+  /// connection without dialback.
+  void _handleSaslAuth(Element el) {
+    final mech = el.attrs['mechanism'];
+    if (mech != 'EXTERNAL') {
+      socket.add(utf8.encode(
+        '<failure xmlns="$_nsSasl"><invalid-mechanism/></failure>',
+      ));
+      return;
+    }
+    final sock = socket;
+    if (sock is! SecureSocket) {
+      socket.add(utf8.encode(
+        '<failure xmlns="$_nsSasl"><encryption-required/></failure>',
+      ));
+      return;
+    }
+    String claimed;
+    try {
+      claimed = utf8.decode(base64.decode(el.text.trim()));
+    } catch (_) {
+      socket.add(utf8.encode(
+        '<failure xmlns="$_nsSasl"><malformed-request/></failure>',
+      ));
+      return;
+    }
+    final cert = sock.peerCertificate;
+    final cn = cert == null ? null : _subjectCN(cert.subject);
+    if (cn == null || cn != claimed) {
+      socket.add(utf8.encode(
+        '<failure xmlns="$_nsSasl"><not-authorized/></failure>',
+      ));
+      _close();
+      return;
+    }
+    _authenticatedAs = claimed;
+    socket.add(utf8.encode('<success xmlns="$_nsSasl"/>'));
   }
 
   /// Inbound `<db:verify from=peer to=us id=PEER_STREAM_ID>KEY</db:verify>`.

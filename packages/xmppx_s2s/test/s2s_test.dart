@@ -334,4 +334,174 @@ void main() {
       await srvB.close();
     });
   });
+
+  group('s2s SASL EXTERNAL (RFC 6120 §13.8)', () {
+    test('peer presenting matching client cert authenticates without dialback',
+        () async {
+      final certDir = _findCerts();
+      if (certDir == null) fail('s2s certs missing');
+
+      SecurityContext serverCtx(String selfDomain, String trustDomain) =>
+          SecurityContext()
+            ..useCertificateChain('${certDir.path}/$selfDomain.cert.pem')
+            ..usePrivateKey('${certDir.path}/$selfDomain.key.pem')
+            ..setTrustedCertificates('${certDir.path}/$trustDomain.cert.pem');
+
+      // Client context carries OUR cert so the receiving server can
+      // validate us via SASL EXTERNAL.
+      SecurityContext clientCtx(String d) => SecurityContext()
+        ..useCertificateChain('${certDir.path}/$d.cert.pem')
+        ..usePrivateKey('${certDir.path}/$d.key.pem');
+
+      final srvA = Server(
+        domain: 'a.example',
+        userStore: UserStore.inMemory({'alice': 'p'}),
+      );
+      final srvB = Server(
+        domain: 'b.example',
+        userStore: UserStore.inMemory({'bob': 'p'}),
+      );
+      await srvA.listen(host: '127.0.0.1', port: 0);
+      await srvB.listen(host: '127.0.0.1', port: 0);
+
+      // Distinct secrets — proves dialback is NOT used (it would fail
+      // verify-out since neither side knows the other's secret).
+      final s2sA = S2SManager(server: srvA, secret: 'A-only-secret');
+      final s2sB = S2SManager(server: srvB, secret: 'B-only-secret');
+      final aPort = await s2sA.listen(
+        host: '127.0.0.1', port: 0,
+        tlsContext: serverCtx('a.example', 'b.example'),
+        requestClientCertificate: true,
+      );
+      final bPort = await s2sB.listen(
+        host: '127.0.0.1', port: 0,
+        tlsContext: serverCtx('b.example', 'a.example'),
+        requestClientCertificate: true,
+      );
+
+      s2sA.registerPeer(S2SPeer(
+        'b.example', '127.0.0.1', bPort,
+        tls: true,
+        clientContext: clientCtx('a.example'),
+        onBadCertificate: (_) => true,
+      ));
+      s2sB.registerPeer(S2SPeer(
+        'a.example', '127.0.0.1', aPort,
+        tls: true,
+        clientContext: clientCtx('b.example'),
+        onBadCertificate: (_) => true,
+      ));
+
+      final bob = await Client.tcp(host: '127.0.0.1', port: srvB.port);
+      final got = Completer<Element>();
+      bob.connection.events.on('element', (Object? e, [Object? _]) {
+        if (e is Element &&
+            e.name == 'message' &&
+            e.getChild('body')?.text == 'hello via EXTERNAL' &&
+            !got.isCompleted) {
+          got.complete(e);
+        }
+      });
+      await bob.start(jid: JID('bob', 'b.example'), password: 'p');
+
+      final alice = await Client.tcp(host: '127.0.0.1', port: srvA.port);
+      await alice.start(jid: JID('alice', 'a.example'), password: 'p');
+      await alice.send(Element('message', {
+        'to': 'bob@b.example',
+        'type': 'chat',
+        'id': 'm-ext-1',
+      })..appendChild(Element('body')..t('hello via EXTERNAL')));
+
+      final received = await got.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => throw StateError('bob never got the EXTERNAL message'),
+      );
+      expect(received.attrs['from'], startsWith('alice@a.example'));
+
+      await alice.stop();
+      await bob.stop();
+      await s2sA.close();
+      await s2sB.close();
+      await srvA.close();
+      await srvB.close();
+    });
+
+    test('peer presenting a cert for the wrong domain is rejected', () async {
+      final certDir = _findCerts();
+      if (certDir == null) fail('s2s certs missing');
+
+      SecurityContext ctx(String d) => SecurityContext()
+        ..useCertificateChain('${certDir.path}/$d.cert.pem')
+        ..usePrivateKey('${certDir.path}/$d.key.pem');
+
+      // Honest server trusts BOTH self-signed certs as CAs so the TLS
+      // handshake completes regardless of which cert the peer presents;
+      // the SASL EXTERNAL layer catches the CN-vs-claim mismatch.
+      final honestCtx = SecurityContext()
+        ..useCertificateChain('${certDir.path}/b.example.cert.pem')
+        ..usePrivateKey('${certDir.path}/b.example.key.pem')
+        ..setTrustedCertificates('${certDir.path}/a.example.cert.pem')
+        ..setTrustedCertificates('${certDir.path}/b.example.cert.pem');
+
+      final srvHonest = Server(
+        domain: 'b.example',
+        userStore: UserStore.inMemory({'bob': 'p'}),
+      );
+      final srvLiar = Server(
+        domain: 'a.example', // claims a.example...
+        userStore: UserStore.inMemory({'mallory': 'p'}),
+      );
+      await srvHonest.listen(host: '127.0.0.1', port: 0);
+      await srvLiar.listen(host: '127.0.0.1', port: 0);
+
+      final s2sHonest = S2SManager(server: srvHonest, secret: 'b-secret');
+      // ...but the liar presents b.example's cert. CN won't match
+      // claimed 'a.example'.
+      final s2sLiar = S2SManager(server: srvLiar, secret: 'x-secret');
+
+      final honestPort = await s2sHonest.listen(
+        host: '127.0.0.1', port: 0,
+        tlsContext: honestCtx,
+        requestClientCertificate: true,
+      );
+
+      s2sLiar.registerPeer(S2SPeer(
+        'b.example', '127.0.0.1', honestPort,
+        tls: true,
+        clientContext: ctx('b.example'), // wrong cert for a.example
+        onBadCertificate: (_) => true,
+      ));
+
+      final bob = await Client.tcp(host: '127.0.0.1', port: srvHonest.port);
+      var sawForged = false;
+      bob.connection.events.on('element', (Object? e, [Object? _]) {
+        if (e is Element &&
+            e.name == 'message' &&
+            e.getChild('body')?.text == 'forged') {
+          sawForged = true;
+        }
+      });
+      await bob.start(jid: JID('bob', 'b.example'), password: 'p');
+
+      final mallory =
+          await Client.tcp(host: '127.0.0.1', port: srvLiar.port);
+      await mallory.start(jid: JID('mallory', 'a.example'), password: 'p');
+      await mallory.send(Element('message', {
+        'to': 'bob@b.example',
+        'type': 'chat',
+        'id': 'm-forge',
+      })..appendChild(Element('body')..t('forged')));
+
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      expect(sawForged, isFalse,
+          reason: 'CN-mismatch must fail SASL EXTERNAL');
+
+      await mallory.stop();
+      await bob.stop();
+      await s2sHonest.close();
+      await s2sLiar.close();
+      await srvHonest.close();
+      await srvLiar.close();
+    });
+  });
 }
