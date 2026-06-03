@@ -2,4 +2,5 @@
 library;
 
 export 'src/quic_pair.dart';
+export 'src/quic_udp_socket.dart';
 export 'src/xmpp_quic_stream.dart';
