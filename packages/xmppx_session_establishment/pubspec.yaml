@@ -1,12 +1,16 @@
 name: xmppx_session_establishment
-description: RFC 3921 session establishment (legacy, optional in RFC 6120).
+description: >-
+  Legacy RFC 3921 session establishment for xmppx — optional under
+  RFC 6120, kept for compatibility with older servers.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
 
 environment:
   sdk: ^3.6.0
-
-resolution: workspace
 
 dependencies:
   xmppx_xml: ^0.0.1

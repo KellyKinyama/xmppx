@@ -1,12 +1,19 @@
 name: xmppx_s2s
-description: Server-to-server (XEP-0220 dialback) federation for xmppx.
+description: >-
+  Server-to-server federation (RFC 6120 §5) with XEP-0220 dialback
+  and SRV resolution for xmppx_server.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
+
+false_secrets:
+  - /test/certs/**
 
 environment:
   sdk: ^3.6.0
-
-resolution: workspace
 
 dependencies:
   crypto: ^3.0.0

@@ -1,28 +1,34 @@
 name: xmppx_server
-description: Minimal XMPP server stream — accept, PLAIN auth, resource binding, route.
-publish_to: none
+description: >-
+  Embeddable XMPP server with c2s, s2s host, SASL, resource binding,
+  routing, and 35+ XEPs — TLS, MUC, PEP, MAM, Carbons, SM, SASL2, FAST.
 version: 0.0.1
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
+
+false_secrets:
+  - /test/certs/**
 
 environment:
   sdk: ^3.6.0
 
-resolution: workspace
-
 dependencies:
-  xmppx_connection: any
-  xmppx_connection_tcp: any
-  xmppx_error: any
-  xmppx_events: any
-  xmppx_id: any
-  xmppx_jid: any
-  xmppx_sasl_scram_sha1: any
-  xmppx_xml: any
   crypto: ^3.0.0
   sqlite3: ^2.4.0
+  xmppx_xml: ^0.0.1
+  xmppx_jid: ^0.0.1
+  xmppx_events: ^0.0.1
+  xmppx_error: ^0.0.1
+  xmppx_id: ^0.0.1
+  xmppx_connection: ^0.0.1
+  xmppx_connection_tcp: ^0.0.1
+  xmppx_sasl_scram_sha1: ^0.0.1
 
 dev_dependencies:
-  lints: ^5.0.0
   test: ^1.25.0
-  xmppx_client: any
-  xmppx_sasl: any
-  xmppx_sasl_scram_sha1: any
+  lints: ^5.0.0
+  xmppx_client: ^0.0.1
+  xmppx_sasl: ^0.0.1

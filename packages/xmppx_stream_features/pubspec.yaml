@@ -1,12 +1,16 @@
 name: xmppx_stream_features
-description: Stream feature negotiation router for xmppx.
+description: >-
+  Stream feature negotiation router (RFC 6120 §4.3) for xmppx —
+  installs SASL, bind, STARTTLS, stream management, and others.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
 
 environment:
   sdk: ^3.6.0
-
-resolution: workspace
 
 dependencies:
   xmppx_xml: ^0.0.1

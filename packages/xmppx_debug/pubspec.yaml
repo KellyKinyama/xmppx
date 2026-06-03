@@ -1,15 +1,21 @@
 name: xmppx_debug
-description: Wire-tracing helpers for xmppx — prints incoming/outgoing stanzas with sensitive SASL payloads redacted (port of @xmpp/debug).
+description: >-
+  Wire-tracing helpers for xmppx — prints incoming and outgoing
+  stanzas with SASL, SASL2 and FAST token payloads redacted.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
 resolution: workspace
 
 environment:
-  sdk: ^3.5.0
+  sdk: ^3.6.0
 
 dependencies:
-  xmppx_events:
-  xmppx_xml:
+  xmppx_events: ^0.0.1
+  xmppx_xml: ^0.0.1
 
 dev_dependencies:
   test: ^1.25.0
+  lints: ^5.0.0

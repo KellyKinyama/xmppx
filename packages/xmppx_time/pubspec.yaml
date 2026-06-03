@@ -1,11 +1,17 @@
 name: xmppx_time
-description: XMPP date/time formatting helpers (XEP-0082 / XEP-0202) — Dart port of @xmpp/time.
+description: >-
+  XMPP date and time formatting helpers (XEP-0082 / XEP-0202) — Dart
+  port of @xmpp/time with native local-timezone offset sign.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
 resolution: workspace
 
 environment:
-  sdk: ^3.5.0
+  sdk: ^3.6.0
 
 dev_dependencies:
   test: ^1.25.0
+  lints: ^5.0.0

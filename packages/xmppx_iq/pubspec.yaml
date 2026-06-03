@@ -1,19 +1,23 @@
 name: xmppx_iq
-description: IQ request/reply helpers and route registration (port of @xmpp/iq).
+description: >-
+  IQ request/reply caller and callee with route registration and
+  timeouts — port of @xmpp/iq for the xmppx Dart stack.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
 resolution: workspace
+
 environment:
   sdk: ^3.6.0
+
 dependencies:
-  xmppx_xml:
-    path: ../xmppx_xml
-  xmppx_middleware:
-    path: ../xmppx_middleware
-  xmppx_error:
-    path: ../xmppx_error
-  xmppx_id:
-    path: ../xmppx_id
+  xmppx_xml: ^0.0.1
+  xmppx_middleware: ^0.0.1
+  xmppx_error: ^0.0.1
+  xmppx_id: ^0.0.1
+
 dev_dependencies:
   test: ^1.25.0
   lints: ^5.0.0

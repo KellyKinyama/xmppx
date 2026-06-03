@@ -1,15 +1,20 @@
 name: xmppx_uri
-description: XEP-0147 XMPP URI scheme parser — port of @xmpp/uri.
+description: >-
+  Parser for XEP-0147 xmpp: URIs supporting both bare and authority
+  forms, with percent-decoded JIDs and semicolon-separated query.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
 
 environment:
   sdk: ^3.6.0
-
-resolution: workspace
 
 dependencies:
   xmppx_jid: ^0.0.1
 
 dev_dependencies:
   test: ^1.25.0
+  lints: ^5.0.0

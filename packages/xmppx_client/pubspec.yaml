@@ -1,12 +1,16 @@
 name: xmppx_client
-description: High-level XMPP client facade tying transports, SASL, bind, and middleware together.
+description: >-
+  High-level XMPP client facade that wires together transports, SASL,
+  resource binding and middleware — the main entry point for xmppx users.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
 
 environment:
   sdk: ^3.6.0
-
-resolution: workspace
 
 dependencies:
   xmppx_xml: ^0.0.1
@@ -20,6 +24,7 @@ dependencies:
   xmppx_sasl: ^0.0.1
   xmppx_sasl_plain: ^0.0.1
   xmppx_sasl_scram_sha1: ^0.0.1
+  xmppx_sasl_scram_sha256: ^0.0.1
   xmppx_resource_binding: ^0.0.1
   xmppx_session_establishment: ^0.0.1
 

@@ -1,18 +1,23 @@
 name: xmppx_sasl_anonymous
-description: SASL ANONYMOUS mechanism (RFC 4505) — port of @xmpp/sasl-anonymous.
+description: >-
+  SASL ANONYMOUS mechanism (RFC 4505) for xmppx — port of
+  @xmpp/sasl-anonymous, useful for guest and trial logins.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
+resolution: workspace
 
 environment:
   sdk: ^3.6.0
-
-resolution: workspace
 
 dependencies:
   xmppx_sasl: ^0.0.1
 
 dev_dependencies:
   test: ^1.25.0
+  lints: ^5.0.0
   xmppx_client: ^0.0.1
   xmppx_server: ^0.0.1
   xmppx_jid: ^0.0.1
