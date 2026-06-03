@@ -1960,7 +1960,21 @@ class Server {
 
   void _archiveMessage(Element msg, String fromBare, String toBare) {
     if (msg.getChildText('body') == null) return; // skip empty receipts etc.
-    archive.archive(fromBare: fromBare, toBare: toBare, stanza: msg);
+    String? sid;
+    for (final c in msg.childElements) {
+      if (c.name == 'stanza-id' &&
+          c.getNS() == nsSid &&
+          c.attrs['by'] == domain) {
+        sid = c.attrs['id'];
+        break;
+      }
+    }
+    archive.archive(
+      fromBare: fromBare,
+      toBare: toBare,
+      stanza: msg,
+      id: sid,
+    );
   }
 
   // -- presence ------------------------------------------------------------

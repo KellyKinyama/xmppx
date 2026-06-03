@@ -116,6 +116,13 @@ class SqliteStores {
         'ALTER TABLE roster ADD COLUMN ask_subscribe INTEGER NOT NULL DEFAULT 0',
       );
     }
+    final mamCols = _db
+        .select('PRAGMA table_info(mam)')
+        .map((r) => r['name'] as String)
+        .toSet();
+    if (!mamCols.contains('entry_id')) {
+      _db.execute('ALTER TABLE mam ADD COLUMN entry_id TEXT');
+    }
   }
 }
 
@@ -363,17 +370,20 @@ class _SqliteArchive implements MessageArchive {
     required String fromBare,
     required String toBare,
     required Element stanza,
+    String? id,
   }) {
     final xml = stanza.toString();
     final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
     _db.execute(
-      'INSERT INTO mam(owner, from_bare, to_bare, ts, xml) VALUES(?,?,?,?,?)',
-      [fromBare, fromBare, toBare, ts, xml],
+      'INSERT INTO mam(owner, from_bare, to_bare, ts, xml, entry_id) '
+      'VALUES(?,?,?,?,?,?)',
+      [fromBare, fromBare, toBare, ts, xml, id],
     );
     if (toBare != fromBare) {
       _db.execute(
-        'INSERT INTO mam(owner, from_bare, to_bare, ts, xml) VALUES(?,?,?,?,?)',
-        [toBare, fromBare, toBare, ts, xml],
+        'INSERT INTO mam(owner, from_bare, to_bare, ts, xml, entry_id) '
+        'VALUES(?,?,?,?,?,?)',
+        [toBare, fromBare, toBare, ts, xml, id],
       );
     }
   }
@@ -381,9 +391,9 @@ class _SqliteArchive implements MessageArchive {
   @override
   List<ArchivedMessage> query({required String ownerBare, String? withBare}) {
     final sql = withBare == null
-        ? 'SELECT id, from_bare, to_bare, ts, xml FROM mam '
+        ? 'SELECT id, entry_id, from_bare, to_bare, ts, xml FROM mam '
               'WHERE owner = ? ORDER BY id ASC'
-        : 'SELECT id, from_bare, to_bare, ts, xml FROM mam '
+        : 'SELECT id, entry_id, from_bare, to_bare, ts, xml FROM mam '
               'WHERE owner = ? AND (from_bare = ? OR to_bare = ?) '
               'ORDER BY id ASC';
     final params = withBare == null
@@ -393,7 +403,7 @@ class _SqliteArchive implements MessageArchive {
     return rows
         .map(
           (r) => ArchivedMessage(
-            id: 'mam-${r['id']}',
+            id: (r['entry_id'] as String?) ?? 'mam-${r['id']}',
             timestamp: DateTime.fromMillisecondsSinceEpoch(
               r['ts'] as int,
               isUtc: true,

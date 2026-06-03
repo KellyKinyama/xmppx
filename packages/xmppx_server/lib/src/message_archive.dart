@@ -22,11 +22,15 @@ class ArchivedMessage {
 /// the conversation with a specific bare JID.
 abstract class MessageArchive {
   /// Append a copy of [stanza] to the owners' archives implied by
-  /// [fromBare] and [toBare] (one or both).
+  /// [fromBare] and [toBare] (one or both). If [id] is non-null it is
+  /// used as the archive entry id (e.g. the XEP-0359 stanza-id stamped
+  /// by the server); otherwise the implementation mints a synthetic
+  /// `mam-N` id.
   void archive({
     required String fromBare,
     required String toBare,
     required Element stanza,
+    String? id,
   });
 
   /// Return chronologically-ordered entries visible to [ownerBare],
@@ -45,9 +49,10 @@ class _InMemoryArchive implements MessageArchive {
     required String fromBare,
     required String toBare,
     required Element stanza,
+    String? id,
   }) {
     final entry = ArchivedMessage(
-      id: 'mam-${++_counter}',
+      id: id ?? 'mam-${++_counter}',
       timestamp: DateTime.now().toUtc(),
       fromBare: fromBare,
       toBare: toBare,
