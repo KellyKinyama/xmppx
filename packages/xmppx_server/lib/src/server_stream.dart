@@ -1,0 +1,864 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:xmppx_connection/xmppx_connection.dart';
+import 'package:xmppx_connection_tcp/xmppx_connection_tcp.dart';
+import 'package:xmppx_events/xmppx_events.dart';
+import 'package:xmppx_id/xmppx_id.dart';
+import 'package:xmppx_jid/xmppx_jid.dart';
+import 'package:xmppx_sasl_scram_sha1/xmppx_sasl_scram_sha1.dart';
+import 'package:xmppx_xml/xmppx_xml.dart';
+
+import 'user_store.dart';
+
+const String _nsStream = 'http://etherx.jabber.org/streams';
+const String _nsSasl = 'urn:ietf:params:xml:ns:xmpp-sasl';
+const String _nsSasl2 = 'urn:xmpp:sasl:2';
+const String _nsBind = 'urn:ietf:params:xml:ns:xmpp-bind';
+const String _nsBind2 = 'urn:xmpp:bind:0';
+const String _nsFast0 = 'urn:xmpp:fast:0';
+const String _nsStartTls = 'urn:ietf:params:xml:ns:xmpp-tls';
+const String _nsRegister = 'jabber:iq:register';
+const String _nsRegisterFeature = 'http://jabber.org/features/iq-register';
+const String _nsSm3 = 'urn:xmpp:sm:3';
+const String _nsCsi = 'urn:xmpp:csi:0';
+const String _nsRosterVer = 'urn:xmpp:features:rosterver';
+
+/// Stages of one server-side client session.
+enum ServerStreamState {
+  /// Awaiting the initial `<stream:stream>` from the client.
+  awaitingHeader,
+
+  /// Header received; STARTTLS advertised; awaiting `<starttls/>`.
+  awaitingStartTls,
+
+  /// Header received, features advertised, awaiting SASL.
+  authenticating,
+
+  /// SASL success sent, awaiting restart header.
+  awaitingRestartHeader,
+
+  /// Restart header received, bind feature advertised, awaiting bind iq.
+  binding,
+
+  /// Resource bound; routing stanzas.
+  online,
+
+  /// Stream closing or closed.
+  closing,
+  closed,
+}
+
+/// Function the server calls once a session is bound, to deliver stanzas
+/// originating from this stream.
+typedef StanzaRouteFn = void Function(Element stanza, JID from);
+
+/// XEP-0198 §5: callback supplied by the Server so a freshly-authed
+/// stream can locate a parked resumable stream by SM id + user.
+typedef ResumeLookup = ServerStream? Function(String previd, String user);
+
+/// XEP-0198 §5: callback fired after a successful resumption so the
+/// Server can swap [oldStream] for [newStream] in its session map.
+typedef ResumeAdopted =
+    void Function(ServerStream oldStream, ServerStream newStream);
+
+/// Drives the server side of one accepted client socket through:
+/// stream header → PLAIN → restart → bind → online.
+class ServerStream {
+  ServerStream({
+    required this.transport,
+    required this.domain,
+    required this.userStore,
+    StanzaRouteFn? onStanza,
+    String namespace = 'jabber:client',
+    SecurityContext? tlsContext,
+    bool tlsRequired = true,
+    bool inBandRegistration = false,
+    ResumeLookup? resumeLookup,
+    ResumeAdopted? onResumed,
+  }) : _ns = namespace,
+       _onStanza = onStanza,
+       _tlsContext = tlsContext,
+       _tlsRequired = tlsRequired,
+       _inBandRegistration = inBandRegistration,
+       _resumeLookup = resumeLookup,
+       _onResumed = onResumed {
+    _attach();
+  }
+
+  final Transport transport;
+  final String domain;
+  final UserStore userStore;
+  final String _ns;
+  final SecurityContext? _tlsContext;
+  final bool _tlsRequired;
+  final bool _inBandRegistration;
+  final ResumeLookup? _resumeLookup;
+  final ResumeAdopted? _onResumed;
+  StanzaRouteFn? _onStanza;
+  set onStanza(StanzaRouteFn fn) => _onStanza = fn;
+
+  /// XEP-0280 carbons: forwarded copies of 1:1 messages are sent to this
+  /// resource once enabled by the client via an iq:set.
+  bool carbonsEnabled = false;
+
+  /// XEP-0198 stream management state.
+  bool _smEnabled = false;
+  String? _smId;
+  // -- XEP-0352 Client State Indication
+  bool _csiActive = true;
+  final List<Element> _csiDeferred = [];
+  bool get csiActive => _csiActive;
+  int get csiDeferredCount => _csiDeferred.length;
+  int _smInbound = 0;
+  int _smOutbound = 0;
+  bool _smResumable = false;
+  final List<({int seq, Element el})> _smUnacked = [];
+  bool get smEnabled => _smEnabled;
+  bool get smResumable => _smResumable;
+  String? get smId => _smId;
+  int get smInbound => _smInbound;
+  int get smOutbound => _smOutbound;
+  int get smUnackedCount => _smUnacked.length;
+
+  final Emitter events = Emitter();
+
+  Parser _parser = Parser();
+  late StreamSubscription<String> _bytesSub;
+
+  ServerStreamState _state = ServerStreamState.awaitingHeader;
+  ServerStreamState get state => _state;
+
+  String? _authedUser;
+  JID? _boundJid;
+  JID? get boundJid => _boundJid;
+
+  /// SCRAM-SHA-1 server state, populated on `<auth mechanism='SCRAM-SHA-1'>`.
+  ScramServerExchange? _scram;
+
+  /// Whatever stream:stream we last emitted; used as parent for outgoing
+  /// elements so prefix inheritance is semantically correct.
+  Element? _outRoot;
+
+  // -- wiring --------------------------------------------------------------
+
+  void _attach() {
+    _attachParserCallbacks();
+    _bytesSub = transport.incoming
+        .cast<List<int>>()
+        .transform(const Utf8Decoder(allowMalformed: false))
+        .listen(
+          (s) => _parser.write(s),
+          onError: (Object e, StackTrace _) => events.emit('error', e),
+          onDone: _onTransportDone,
+        );
+  }
+
+  void _attachParserCallbacks() {
+    _parser.onStart = _onClientHeader;
+    _parser.onElement = _onClientElement;
+    _parser.onEnd = _onClientEnd;
+    _parser.onError = (e) => events.emit('error', e);
+  }
+
+  void _resetParser() {
+    _parser.onStart = null;
+    _parser.onElement = null;
+    _parser.onEnd = null;
+    _parser.onError = null;
+    _parser = Parser();
+    _attachParserCallbacks();
+  }
+
+  // -- state ---------------------------------------------------------------
+
+  void _setState(ServerStreamState s) {
+    if (_state == s) return;
+    _state = s;
+    events.emit('state', s);
+  }
+
+  // -- inbound -------------------------------------------------------------
+
+  Future<void> _onClientHeader(Element clientRoot) async {
+    final to = clientRoot.attrs['to'];
+    if (to != null && to.isNotEmpty && to != domain) {
+      await _streamErrorAndClose('host-unknown');
+      return;
+    }
+    final hdr = Element('stream:stream', {
+      'from': domain,
+      'id': stanzaId(12),
+      'version': '1.0',
+      'xmlns': _ns,
+      'xmlns:stream': _nsStream,
+    });
+    _outRoot = hdr;
+    await _writeRaw("<?xml version='1.0'?>${hdr.openTag()}");
+    if (_tlsContext != null && !transport.isSecure) {
+      await _sendFeatures(_startTlsFeatures());
+      _setState(ServerStreamState.awaitingStartTls);
+    } else if (_authedUser == null) {
+      await _sendFeatures(_authFeatures());
+      _setState(ServerStreamState.authenticating);
+    } else {
+      await _sendFeatures(_bindFeatures());
+      _setState(ServerStreamState.binding);
+    }
+  }
+
+  Future<void> _onClientElement(Element el) async {
+    try {
+      switch (_state) {
+        case ServerStreamState.awaitingStartTls:
+          await _handleStartTls(el);
+        case ServerStreamState.authenticating:
+          await _handleSasl(el);
+        case ServerStreamState.binding:
+          await _handleBind(el);
+        case ServerStreamState.online:
+          _routeOutbound(el);
+        case ServerStreamState.awaitingHeader:
+        case ServerStreamState.awaitingRestartHeader:
+        case ServerStreamState.closing:
+        case ServerStreamState.closed:
+          // unexpected pre-header stanza — ignore
+          break;
+      }
+    } catch (e) {
+      events.emit('error', e);
+    }
+  }
+
+  Future<void> _handleStartTls(Element el) async {
+    if (!el.isA('starttls', _nsStartTls)) {
+      await _writeRaw('<failure xmlns="$_nsStartTls"/>');
+      await close();
+      return;
+    }
+    final t = transport;
+    if (t is! TcpTransport) {
+      await _writeRaw('<failure xmlns="$_nsStartTls"/>');
+      await close();
+      return;
+    }
+    await _writeRaw('<proceed xmlns="$_nsStartTls"/>');
+    await t.upgradeServer(_tlsContext!);
+    // Same StreamController feeds the parser; reset parser to expect a
+    // fresh `<stream:stream>` header on the now-secure channel.
+    _resetParser();
+    _setState(ServerStreamState.awaitingHeader);
+  }
+
+  Future<void> _handleSasl(Element el) async {
+    // XEP-0077 in-band registration: pre-auth iq with `jabber:iq:register`
+    // is handled here when enabled (it must work without authentication).
+    if (_inBandRegistration && el.name == 'iq') {
+      final q = el.getChild('query', _nsRegister);
+      if (q != null) {
+        await _handleRegisterIq(el, q);
+        return;
+      }
+    }
+    // XEP-0388 SASL2: single-round auth + inline XEP-0386 Bind 2 + XEP-0484
+    // FAST token issuance / consumption. Detected by the sasl:2 namespace.
+    if (el.isA('authenticate', _nsSasl2)) {
+      await _handleSasl2Authenticate(el);
+      return;
+    }
+    if (el.isA('auth', _nsSasl)) {
+      await _handleSaslAuth(el);
+      return;
+    }
+    if (el.isA('response', _nsSasl)) {
+      await _handleSaslResponse(el);
+      return;
+    }
+    if (el.isA('abort', _nsSasl)) {
+      await _saslFailure('aborted');
+      return;
+    }
+    await _saslFailure('malformed-request');
+  }
+
+  Future<void> _handleRegisterIq(Element iq, Element query) async {
+    final id = iq.attrs['id'] ?? '';
+    final type = iq.attrs['type'];
+    if (type == 'get') {
+      final reply = Element('iq', {'type': 'result', 'id': id, 'from': domain});
+      final q = reply.c('query', {'xmlns': _nsRegister});
+      q.c('instructions').t('Choose a username and password.');
+      q.c('username');
+      q.c('password');
+      await _send(reply);
+      return;
+    }
+    if (type != 'set') {
+      await _sendRegisterError(id, 'bad-request', 'modify');
+      return;
+    }
+    final user = query.getChildText('username') ?? '';
+    final pass = query.getChildText('password') ?? '';
+    if (user.isEmpty || pass.isEmpty) {
+      await _sendRegisterError(id, 'not-acceptable', 'modify');
+      return;
+    }
+    if (!userStore.register(user, pass)) {
+      await _sendRegisterError(id, 'conflict', 'cancel');
+      return;
+    }
+    final reply = Element('iq', {'type': 'result', 'id': id, 'from': domain});
+    await _send(reply);
+  }
+
+  Future<void> _sendRegisterError(
+    String id,
+    String condition,
+    String type,
+  ) async {
+    final iq = Element('iq', {'type': 'error', 'id': id, 'from': domain});
+    final err = iq.c('error', {'type': type});
+    err.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas'});
+    await _send(iq);
+  }
+
+  Future<void> _handleSaslAuth(Element el) async {
+    final mech = el.attrs['mechanism'];
+    final payload = el.text.trim();
+    switch (mech) {
+      case 'PLAIN':
+        await _handlePlain(payload);
+      case 'SCRAM-SHA-1':
+        await _handleScramClientFirst(payload, scramSha1Algo);
+      case 'SCRAM-SHA-256':
+        await _handleScramClientFirst(payload, scramSha256Algo);
+      default:
+        await _saslFailure('invalid-mechanism');
+    }
+  }
+
+  Future<void> _handlePlain(String payload) async {
+    List<int> raw;
+    try {
+      raw = base64.decode(payload);
+    } catch (_) {
+      await _saslFailure('incorrect-encoding');
+      return;
+    }
+    final parts = utf8.decode(raw, allowMalformed: true).split('\u0000');
+    if (parts.length != 3) {
+      await _saslFailure('malformed-request');
+      return;
+    }
+    final user = parts[1];
+    final pass = parts[2];
+    if (!userStore.authenticatePlain(
+      user: user,
+      password: pass,
+      domain: domain,
+    )) {
+      await _saslFailure('not-authorized');
+      return;
+    }
+    await _saslSuccess(user);
+  }
+
+  Future<void> _handleScramClientFirst(
+    String payload,
+    ScramAlgo algo,
+  ) async {
+    String clientFirst;
+    try {
+      clientFirst = utf8.decode(base64.decode(payload));
+    } catch (_) {
+      await _saslFailure('incorrect-encoding');
+      return;
+    }
+    final rng = Random.secure();
+    final nonceBytes = List<int>.generate(18, (_) => rng.nextInt(256));
+    final saltBytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    final scram = ScramServerExchange(
+      algo: algo,
+      serverNonce: base64.encode(nonceBytes),
+      salt: saltBytes,
+      iterationCount: 4096,
+      lookupPassword: userStore.lookupPassword,
+    );
+    String serverFirst;
+    try {
+      serverFirst = scram.handleClientFirst(clientFirst);
+    } on ScramProtoError {
+      await _saslFailure('malformed-request');
+      return;
+    }
+    _scram = scram;
+    await _send(
+      Element('challenge', {'xmlns': _nsSasl})
+        ..t(base64.encode(utf8.encode(serverFirst))),
+    );
+  }
+
+  Future<void> _handleSaslResponse(Element el) async {
+    final scram = _scram;
+    if (scram == null) {
+      await _saslFailure('malformed-request');
+      return;
+    }
+    // After server-final, the client sends an empty <response/> and we
+    // reply <success/>. Detect that final empty frame.
+    if (scram.username != null && el.text.trim().isEmpty) {
+      _scram = null;
+      await _saslSuccess(scram.username!);
+      return;
+    }
+    String clientFinal;
+    try {
+      clientFinal = utf8.decode(base64.decode(el.text.trim()));
+    } catch (_) {
+      await _saslFailure('incorrect-encoding');
+      return;
+    }
+    String serverFinal;
+    try {
+      serverFinal = scram.handleClientFinal(clientFinal);
+    } on ScramAuthError {
+      _scram = null;
+      await _saslFailure('not-authorized');
+      return;
+    } on ScramProtoError {
+      _scram = null;
+      await _saslFailure('malformed-request');
+      return;
+    }
+    await _send(
+      Element('challenge', {'xmlns': _nsSasl})
+        ..t(base64.encode(utf8.encode(serverFinal))),
+    );
+    // Stay in authenticating; the next response (empty) triggers success.
+  }
+
+  Future<void> _saslSuccess(String user) async {
+    _authedUser = user;
+    await _send(Element('success', {'xmlns': _nsSasl}));
+    _resetParser();
+    _setState(ServerStreamState.awaitingRestartHeader);
+  }
+
+  // -- XEP-0388 SASL2 + XEP-0386 Bind 2 + XEP-0484 FAST -------------------
+
+  /// FAST HT-SHA-256-NONE is implemented as a token-equality stub here
+  /// (initial-response = base64('\0' + user + '\0' + token)). It mirrors
+  /// the PLAIN wire shape so the same SASL2 path can authenticate both
+  /// mechanisms; a real deployment would compute HMAC-SHA-256 over
+  /// channel-binding data per the XEP.
+  Future<void> _handleSasl2Authenticate(Element el) async {
+    final mech = el.attrs['mechanism'];
+    final irText = el.getChildText('initial-response')?.trim() ?? '';
+    String payload;
+    try {
+      payload = irText.isEmpty
+          ? ''
+          : utf8.decode(base64.decode(irText), allowMalformed: true);
+    } catch (_) {
+      await _sasl2Failure('incorrect-encoding');
+      return;
+    }
+    String? user;
+    switch (mech) {
+      case 'PLAIN':
+        final parts = payload.split('\u0000');
+        if (parts.length != 3) {
+          await _sasl2Failure('malformed-request');
+          return;
+        }
+        if (!userStore.authenticatePlain(
+          user: parts[1],
+          password: parts[2],
+          domain: domain,
+        )) {
+          await _sasl2Failure('not-authorized');
+          return;
+        }
+        user = parts[1];
+      case 'HT-SHA-256-NONE':
+        final parts = payload.split('\u0000');
+        if (parts.length != 3) {
+          await _sasl2Failure('malformed-request');
+          return;
+        }
+        if (!userStore.validateFastToken(parts[1], parts[2])) {
+          await _sasl2Failure('not-authorized');
+          return;
+        }
+        user = parts[1];
+      default:
+        await _sasl2Failure('invalid-mechanism');
+        return;
+    }
+
+    _authedUser = user;
+
+    // Inline Bind 2: assign resource (from <tag/> hint if present) and
+    // transition directly to online — no stream restart, no iq:set bind.
+    final bind2 = el.getChild('bind', _nsBind2);
+    String resource;
+    if (bind2 != null) {
+      final tag = bind2.getChildText('tag');
+      resource = (tag != null && tag.isNotEmpty)
+          ? '$tag.${stanzaId(8)}'
+          : stanzaId(8);
+    } else {
+      resource = stanzaId(8);
+    }
+    final jid = JID(user, domain, resource);
+    _boundJid = jid;
+
+    // Inline FAST token issuance.
+    String? issuedToken;
+    if (el.getChild('request-token', _nsFast0) != null) {
+      issuedToken = userStore.issueFastToken(user);
+    }
+
+    final success = Element('success', {'xmlns': _nsSasl2});
+    success.c('authorization-identifier').t(jid.toString());
+    if (bind2 != null) {
+      success.c('bound', {'xmlns': _nsBind2});
+    }
+    if (issuedToken != null) {
+      success.c('token', {
+        'xmlns': _nsFast0,
+        'token': issuedToken,
+        'expiry': DateTime.now()
+            .toUtc()
+            .add(const Duration(days: 30))
+            .toIso8601String(),
+      });
+    }
+    await _send(success);
+
+    _setState(ServerStreamState.online);
+    events.emit('online', jid);
+  }
+
+  Future<void> _sasl2Failure(String condition) async {
+    final f = Element('failure', {'xmlns': _nsSasl2});
+    f.c(condition);
+    await _send(f);
+  }
+
+  Future<void> _handleBind(Element el) async {
+    // XEP-0198 §5 resumption: <resume xmlns=sm:3 previd= h=/> replaces
+    // <bind/> in the binding phase.
+    if (el.isA('resume', _nsSm3)) {
+      await _handleResume(el);
+      return;
+    }
+    if (el.name != 'iq' || el.attrs['type'] != 'set') {
+      return;
+    }
+    final id = el.attrs['id'] ?? '';
+    final bind = el.getChild('bind', _nsBind);
+    if (bind == null) return;
+    final requested = bind.getChildText('resource');
+    final resource = (requested != null && requested.isNotEmpty)
+        ? requested
+        : stanzaId(8);
+    final jid = JID(_authedUser, domain, resource);
+    _boundJid = jid;
+    final reply = Element('iq', {'type': 'result', 'id': id});
+    reply.c('bind', {'xmlns': _nsBind}).c('jid').t(jid.toString());
+    await _send(reply);
+    _setState(ServerStreamState.online);
+    events.emit('online', jid);
+  }
+
+  Future<void> _handleResume(Element el) async {
+    final previd = el.attrs['previd'];
+    final hStr = el.attrs['h'];
+    final user = _authedUser;
+    if (previd == null || hStr == null || user == null) {
+      await _sendResumeFailure('bad-request');
+      return;
+    }
+    final h = int.tryParse(hStr);
+    if (h == null) {
+      await _sendResumeFailure('bad-request');
+      return;
+    }
+    final old = _resumeLookup?.call(previd, user);
+    if (old == null) {
+      await _sendResumeFailure('item-not-found');
+      return;
+    }
+    // Take over old session state.
+    _boundJid = old._boundJid;
+    _smInbound = old._smInbound;
+    _smOutbound = old._smOutbound;
+    _smId = old._smId;
+    _smEnabled = true;
+    _smResumable = true;
+    carbonsEnabled = old.carbonsEnabled;
+    // Prune old unacked queue by client's h, copy remainder.
+    old._smUnacked.removeWhere((e) => e.seq <= h);
+    _smUnacked.addAll(old._smUnacked);
+    await _send(
+      Element('resumed', {
+        'xmlns': _nsSm3,
+        'previd': previd,
+        'h': '$_smInbound',
+      }),
+    );
+    _setState(ServerStreamState.online);
+    // Replay unacked stanzas raw, preserving original seq numbers.
+    for (final entry in List.of(_smUnacked)) {
+      entry.el.parent = _outRoot;
+      await _writeRaw(entry.el.toString());
+    }
+    _onResumed?.call(old, this);
+    events.emit('resumed', _boundJid);
+  }
+
+  Future<void> _sendResumeFailure(String condition) async {
+    final f = Element('failed', {'xmlns': _nsSm3});
+    f.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas'});
+    await _send(f);
+  }
+
+  void _routeOutbound(Element el) {
+    // XEP-0198 nonzas are handled in-stream and never routed.
+    if (el.isA('enable', _nsSm3)) {
+      _smEnable(el);
+      return;
+    }
+    if (el.isA('r', _nsSm3)) {
+      _smRespondAck();
+      return;
+    }
+    if (el.isA('a', _nsSm3)) {
+      _smHandleAck(el);
+      return;
+    }
+    // XEP-0352 CSI: client toggles activity.
+    if (el.isA('active', _nsCsi)) {
+      _csiSetActive(true);
+      return;
+    }
+    if (el.isA('inactive', _nsCsi)) {
+      _csiSetActive(false);
+      return;
+    }
+    if (_smEnabled && _isStanza(el)) {
+      _smInbound++;
+    }
+    final fn = _onStanza;
+    final from = _boundJid;
+    if (fn != null && from != null) fn(el, from);
+  }
+
+  bool _isStanza(Element el) =>
+      el.name == 'iq' || el.name == 'message' || el.name == 'presence';
+
+  void _smEnable(Element el) {
+    if (_smEnabled || _state != ServerStreamState.online) return;
+    _smEnabled = true;
+    _smResumable = el.attrs['resume'] == 'true';
+    _smId = 'sm-${DateTime.now().microsecondsSinceEpoch}';
+    final enabled = Element('enabled', {
+      'xmlns': _nsSm3,
+      'id': _smId!,
+      'resume': _smResumable ? 'true' : 'false',
+      if (_smResumable) 'max': '600',
+    });
+    unawaited(_send(enabled));
+  }
+
+  void _smRespondAck() {
+    if (!_smEnabled) return;
+    final a = Element('a', {'xmlns': _nsSm3, 'h': '$_smInbound'});
+    unawaited(_send(a));
+  }
+
+  void _smHandleAck(Element el) {
+    if (!_smEnabled) return;
+    final h = int.tryParse(el.attrs['h'] ?? '');
+    if (h == null) return;
+    _smUnacked.removeWhere((e) => e.seq <= h);
+  }
+
+  // -- outbound API --------------------------------------------------------
+
+  /// Deliver a stanza to this client.
+  Future<void> deliver(Element stanza) => _send(stanza);
+
+  Future<void> _send(Element el) async {
+    // XEP-0352: while inactive, defer non-essential stanzas. An
+    // important stanza flushes the deferred queue first.
+    if (!_csiActive && _isStanza(el)) {
+      if (_csiDeferrable(el)) {
+        _csiCoalesce(el);
+        return;
+      }
+      await _csiFlush();
+    }
+    if (_smEnabled && _isStanza(el)) {
+      _smOutbound++;
+      _smUnacked.add((seq: _smOutbound, el: el));
+    }
+    el.parent = _outRoot;
+    await _writeRaw(el.toString());
+  }
+
+  bool _csiDeferrable(Element el) {
+    if (el.name == 'iq') return false;
+    if (el.name == 'presence') {
+      final t = el.attrs['type'];
+      return t == null || t == 'unavailable';
+    }
+    if (el.name == 'message') {
+      if (el.getChild('body') != null) return false;
+      if (el.getChild('subject') != null) return false;
+      return true;
+    }
+    return false;
+  }
+
+  /// Per XEP-0352 §5.1: coalesce per-contact presence — only the most
+  /// recent presence from a given bare-JID needs to be delivered on
+  /// flush.
+  void _csiCoalesce(Element el) {
+    if (el.name == 'presence') {
+      final from = el.attrs['from'];
+      if (from != null) {
+        final bare = from.split('/').first;
+        _csiDeferred.removeWhere((q) {
+          if (q.name != 'presence') return false;
+          final qf = q.attrs['from'];
+          return qf != null && qf.split('/').first == bare;
+        });
+      }
+    }
+    _csiDeferred.add(el);
+  }
+
+  void _csiSetActive(bool active) {
+    if (active == _csiActive) return;
+    _csiActive = active;
+    if (active) unawaited(_csiFlush());
+  }
+
+  Future<void> _csiFlush() async {
+    if (_csiDeferred.isEmpty) return;
+    final pending = List<Element>.of(_csiDeferred);
+    _csiDeferred.clear();
+    final wasActive = _csiActive;
+    _csiActive = true; // prevent re-deferral during replay
+    for (final el in pending) {
+      await _send(el);
+    }
+    _csiActive = wasActive;
+  }
+
+  Future<void> _sendFeatures(Element features) async {
+    features.name = 'stream:features';
+    await _send(features);
+  }
+
+  Element _authFeatures() {
+    final f = Element('stream:features');
+    final mechs = f.c('mechanisms', {'xmlns': _nsSasl});
+    if (transport.isSecure) {
+      mechs.c('mechanism').t('SCRAM-SHA-256');
+      mechs.c('mechanism').t('SCRAM-SHA-1');
+    }
+    mechs.c('mechanism').t('PLAIN');
+    // XEP-0388 SASL2 advertisement, in parallel with the legacy block.
+    // SCRAM-SHA-* over SASL2 needs multi-round <challenge>/<response>
+    // exchange (XEP-0388 §3); not implemented yet, so SASL2 only offers
+    // PLAIN + HT-SHA-256-NONE here. Legacy SASL above carries SCRAM.
+    final sasl2 = f.c('authentication', {'xmlns': _nsSasl2});
+    sasl2.c('mechanism').t('PLAIN');
+    sasl2.c('mechanism').t('HT-SHA-256-NONE');
+    final inline = sasl2.c('inline');
+    inline.c('bind', {'xmlns': _nsBind2});
+    inline.c('fast', {'xmlns': _nsFast0}).c('mechanism').t('HT-SHA-256-NONE');
+    if (_inBandRegistration) {
+      f.c('register', {'xmlns': _nsRegisterFeature});
+    }
+    return f;
+  }
+
+  Element _startTlsFeatures() {
+    final f = Element('stream:features');
+    final st = f.c('starttls', {'xmlns': _nsStartTls});
+    if (_tlsRequired) st.c('required');
+    return f;
+  }
+
+  Element _bindFeatures() {
+    final f = Element('stream:features');
+    f.c('bind', {'xmlns': _nsBind});
+    f.c('sm', {'xmlns': _nsSm3});
+    f.c('csi', {'xmlns': _nsCsi});
+    f.c('ver', {'xmlns': _nsRosterVer});
+    return f;
+  }
+
+  Future<void> _saslFailure(String condition) async {
+    final f = Element('failure', {'xmlns': _nsSasl});
+    f.c(condition);
+    await _send(f);
+  }
+
+  Future<void> _streamErrorAndClose(String condition) async {
+    final err = Element('stream:error');
+    err.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams'});
+    await _send(err);
+    await close();
+  }
+
+  Future<void> _writeRaw(String s) async {
+    await transport.add(utf8.encode(s));
+  }
+
+  // -- lifecycle -----------------------------------------------------------
+
+  void _onClientEnd() {
+    // Client sent </stream:stream> — if we are awaiting a restart header
+    // this is actually a normal protocol moment between restart headers,
+    // but the parser still emits onEnd for the prior root. Only treat as
+    // shutdown if we were in a steady state.
+    if (_state == ServerStreamState.awaitingRestartHeader) return;
+    unawaited(close());
+  }
+
+  void _onTransportDone() {
+    if (_smEnabled && _smResumable && _boundJid != null && _smId != null) {
+      // Park as resumable instead of tearing down.
+      events.emit('resumable', _smId);
+      return;
+    }
+    _setState(ServerStreamState.closed);
+    events.emit('end', null);
+  }
+
+  /// Graceful close: write footer and tear down.
+  Future<void> close() async {
+    if (_state == ServerStreamState.closed ||
+        _state == ServerStreamState.closing) {
+      return;
+    }
+    _setState(ServerStreamState.closing);
+    try {
+      await _writeRaw('</stream:stream>');
+    } catch (_) {
+      // ignore
+    }
+    try {
+      await transport.close();
+    } catch (_) {}
+    await _bytesSub.cancel();
+    _setState(ServerStreamState.closed);
+  }
+}

@@ -1,0 +1,19 @@
+name: xmppx_connection
+description: Transport-agnostic XMPP stream FSM (port of @xmpp/connection).
+version: 0.0.1
+publish_to: none
+resolution: workspace
+environment:
+  sdk: ^3.6.0
+dependencies:
+  xmppx_xml:
+    path: ../xmppx_xml
+  xmppx_events:
+    path: ../xmppx_events
+  xmppx_jid:
+    path: ../xmppx_jid
+  xmppx_error:
+    path: ../xmppx_error
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0

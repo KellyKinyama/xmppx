@@ -1,0 +1,82 @@
+import 'dart:convert';
+import 'dart:math';
+
+/// Pluggable credential store. Today: in-memory PLAIN only.
+abstract class UserStore {
+  /// Return true iff [user]@[domain] authenticates with [password] via PLAIN.
+  bool authenticatePlain({
+    required String user,
+    required String password,
+    required String domain,
+  });
+
+  /// Return the cleartext password for [user], or `null` if unknown.
+  /// Required for SCRAM derivation server-side; real deployments would
+  /// instead store SCRAM `StoredKey` + `ServerKey` + salt.
+  String? lookupPassword(String user);
+
+  /// True iff [user] is known.
+  bool exists(String user);
+
+  /// Create [user] with [password]. Returns false if the account already
+  /// exists (caller should send `<conflict/>` to the client).
+  bool register(String user, String password);
+
+  /// XEP-0484 FAST: issue a fresh one-shot token for [user]. The token
+  /// supersedes any previous one. Returns the opaque token string the
+  /// server hands back to the client in the SASL2 success element.
+  String issueFastToken(String user);
+
+  /// XEP-0484 FAST: true iff [token] is the currently valid token for
+  /// [user]. Implementations may rotate (consume-on-use) but the
+  /// reference impls keep the token until reissued.
+  bool validateFastToken(String user, String token);
+
+  /// In-memory store. [users] maps `user` (bare local part) → password.
+  factory UserStore.inMemory(Map<String, String> users) =>
+      _InMemoryUserStore(Map.of(users));
+}
+
+class _InMemoryUserStore implements UserStore {
+  _InMemoryUserStore(this._users);
+  final Map<String, String> _users;
+  final Map<String, String> _fastTokens = {};
+
+  @override
+  bool authenticatePlain({
+    required String user,
+    required String password,
+    required String domain,
+  }) {
+    final stored = _users[user];
+    return stored != null && stored == password;
+  }
+
+  @override
+  String? lookupPassword(String user) => _users[user];
+
+  @override
+  bool exists(String user) => _users.containsKey(user);
+
+  @override
+  bool register(String user, String password) {
+    if (_users.containsKey(user)) return false;
+    _users[user] = password;
+    return true;
+  }
+
+  @override
+  String issueFastToken(String user) {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(24, (_) => rng.nextInt(256));
+    final tok = base64Url.encode(bytes);
+    _fastTokens[user] = tok;
+    return tok;
+  }
+
+  @override
+  bool validateFastToken(String user, String token) {
+    final stored = _fastTokens[user];
+    return stored != null && stored == token;
+  }
+}

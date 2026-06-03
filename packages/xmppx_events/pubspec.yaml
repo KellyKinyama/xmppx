@@ -1,0 +1,10 @@
+name: xmppx_events
+description: Small event-emitter + Future helpers (port of @xmpp/events).
+version: 0.0.1
+publish_to: none
+resolution: workspace
+environment:
+  sdk: ^3.6.0
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0

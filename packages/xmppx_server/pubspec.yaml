@@ -1,0 +1,27 @@
+name: xmppx_server
+description: Minimal XMPP server stream — accept, PLAIN auth, resource binding, route.
+publish_to: none
+version: 0.0.1
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_connection: any
+  xmppx_connection_tcp: any
+  xmppx_events: any
+  xmppx_id: any
+  xmppx_jid: any
+  xmppx_sasl_scram_sha1: any
+  xmppx_xml: any
+  crypto: ^3.0.0
+  sqlite3: ^2.4.0
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0
+  xmppx_client: any
+  xmppx_sasl: any
+  xmppx_sasl_scram_sha1: any

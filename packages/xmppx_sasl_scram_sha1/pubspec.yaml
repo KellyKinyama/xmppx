@@ -1,0 +1,17 @@
+name: xmppx_sasl_scram_sha1
+description: SCRAM-SHA-1 SASL mechanism (RFC 5802) for xmppx.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  crypto: ^3.0.0
+  xmppx_sasl: ^0.0.1
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0

@@ -1,0 +1,19 @@
+name: xmppx_iq
+description: IQ request/reply helpers and route registration (port of @xmpp/iq).
+version: 0.0.1
+publish_to: none
+resolution: workspace
+environment:
+  sdk: ^3.6.0
+dependencies:
+  xmppx_xml:
+    path: ../xmppx_xml
+  xmppx_middleware:
+    path: ../xmppx_middleware
+  xmppx_error:
+    path: ../xmppx_error
+  xmppx_id:
+    path: ../xmppx_id
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0

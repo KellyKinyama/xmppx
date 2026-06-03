@@ -1,0 +1,19 @@
+name: xmppx_bosh
+description: BOSH (XEP-0124/0206) HTTP transport adapter for xmppx.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_connection: ^0.0.1
+  xmppx_xml: ^0.0.1
+  xmppx_server: ^0.0.1
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
+  xmppx_jid: ^0.0.1

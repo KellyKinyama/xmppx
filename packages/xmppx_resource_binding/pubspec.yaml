@@ -1,0 +1,20 @@
+name: xmppx_resource_binding
+description: RFC 6120 §7 resource binding for xmppx.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_xml: ^0.0.1
+  xmppx_jid: ^0.0.1
+  xmppx_iq: ^0.0.1
+  xmppx_stream_features: ^0.0.1
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
+  xmppx_middleware: ^0.0.1

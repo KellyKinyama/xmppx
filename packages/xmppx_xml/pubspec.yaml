@@ -1,0 +1,13 @@
+name: xmppx_xml
+description: Streaming XML primitives for XMPP (Element + SAX parser).
+version: 0.0.1
+publish_to: none
+
+resolution: workspace
+
+environment:
+  sdk: ^3.6.0
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0

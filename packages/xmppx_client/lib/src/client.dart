@@ -1,0 +1,219 @@
+import 'dart:async';
+import 'dart:io' show X509Certificate;
+
+import 'package:xmppx_connection/xmppx_connection.dart';
+import 'package:xmppx_connection_tcp/xmppx_connection_tcp.dart';
+import 'package:xmppx_events/xmppx_events.dart';
+import 'package:xmppx_iq/xmppx_iq.dart';
+import 'package:xmppx_jid/xmppx_jid.dart';
+import 'package:xmppx_middleware/xmppx_middleware.dart';
+import 'package:xmppx_resource_binding/xmppx_resource_binding.dart';
+import 'package:xmppx_sasl/xmppx_sasl.dart';
+import 'package:xmppx_sasl_plain/xmppx_sasl_plain.dart';
+import 'package:xmppx_sasl_scram_sha1/xmppx_sasl_scram_sha1.dart';
+import 'package:xmppx_session_establishment/xmppx_session_establishment.dart';
+import 'package:xmppx_stream_features/xmppx_stream_features.dart';
+import 'package:xmppx_xml/xmppx_xml.dart';
+
+/// High-level XMPP client.
+///
+/// Construct with a ready [Connection] (any transport) or via [Client.tcp]
+/// to dial localhost / a given host:port. Call [start] with credentials to
+/// run SASL + resource binding and reach `ConnState.online`.
+class Client implements SaslEntity {
+  Client({required Connection connection, String? resource})
+    : _connection = connection,
+      _resource = resource {
+    _middleware = Middleware(
+      send: connection.send,
+      onError: (e, _) => events.emit('error', e),
+    );
+    streamFeatures = StreamFeatures(middleware: _middleware);
+    iqCaller = IqCaller(
+      middleware: _middleware,
+      send: _middleware.handleOutgoing,
+    );
+    iqCallee = IqCallee(middleware: _middleware);
+    registerPlain(saslFactory);
+    registerScramSha1(saslFactory);
+    registerScramSha256(saslFactory);
+
+    // Pipe parsed stanzas/nonzas through middleware so SASL & feature
+    // handlers see them.
+    connection.events.on('element', (Object? e, [Object? _]) {
+      if (e is Element) _middleware.handleIncoming(e);
+    });
+  }
+
+  /// Convenience factory: dial `host:port` over TCP and wrap in a Client.
+  static Future<Client> tcp({
+    required String host,
+    int port = 5222,
+    String? resource,
+  }) async {
+    final transport = await TcpTransport.connect(host, port);
+    final conn = Connection(transport: transport);
+    return Client(connection: conn, resource: resource);
+  }
+
+  final Connection _connection;
+  String? _resource;
+
+  /// User-facing event bus. **Same instance** as [Connection.events] so
+  /// SASL — which listens on `entity.events` for `'nonza'` — sees raw
+  /// nonzas without any forwarding indirection. Also carries the
+  /// higher-level lifecycle events: `online`, `offline`.
+  @override
+  Emitter get events => _connection.events;
+
+  late final Middleware _middleware;
+  late final StreamFeatures streamFeatures;
+  late final IqCaller iqCaller;
+  late final IqCallee iqCallee;
+  final SaslFactory saslFactory = SaslFactory();
+
+  Connection get connection => _connection;
+  Middleware get middleware => _middleware;
+
+  @override
+  String get domain => _connection.domain ?? '';
+
+  @override
+  Future<void> send(Element stanza) => _connection.send(stanza);
+
+  @override
+  Future<void> restart() async {
+    await _connection.restart();
+  }
+
+  /// Run a full client startup: open the stream against [service] for
+  /// [jid].domain, authenticate with PLAIN using [password], then bind a
+  /// resource. Resolves once the client is `online`; the assigned full JID
+  /// is on [Client.jid].
+  ///
+  /// If [startTls] is true and the server offers `<starttls/>`, the client
+  /// will upgrade the underlying TCP socket to TLS before SASL. Use
+  /// [onBadCertificate] to accept self-signed certs in tests.
+  Future<JID> start({
+    required JID jid,
+    required String password,
+    String? service,
+    bool startTls = false,
+    bool Function(X509Certificate)? onBadCertificate,
+  }) async {
+    final completer = Completer<JID>();
+
+    void rejectIfPending(Object err) {
+      if (!completer.isCompleted) completer.completeError(err);
+    }
+
+    // Surface any middleware / SASL / parser error as a start() rejection
+    // so failed auth doesn't just hang forever.
+    void errListener(Object? e, [Object? _]) {
+      if (e != null) rejectIfPending(e);
+    }
+
+    events.on('error', errListener);
+
+    if (startTls) {
+      _installStartTls(jid.domain, onBadCertificate);
+    }
+
+    installSasl(
+      streamFeatures: streamFeatures,
+      saslFactory: saslFactory,
+      entity: this,
+      onAuthenticate: (done, mechs, _) async {
+        // Prefer SCRAM-SHA-256 > SCRAM-SHA-1 > PLAIN when offered.
+        String? pick;
+        for (final candidate in const [
+          'SCRAM-SHA-256',
+          'SCRAM-SHA-1',
+          'PLAIN',
+        ]) {
+          if (mechs.contains(candidate)) {
+            pick = candidate;
+            break;
+          }
+        }
+        if (pick == null) {
+          throw SaslError(
+            'SASL: no supported mechanism offered. '
+            'Offered: ${mechs.join(', ')}',
+          );
+        }
+        await done(
+          SaslCredentials(username: jid.local, password: password),
+          pick,
+        );
+      },
+    );
+
+    installResourceBinding(
+      streamFeatures: streamFeatures,
+      iqCaller: iqCaller,
+      resource: _resource == null ? null : () => _resource,
+      onBound: (boundJid) {
+        _connection.markOnline(boundJid);
+        if (!completer.isCompleted) completer.complete(boundJid);
+        events.emit('online', boundJid);
+      },
+    );
+
+    installSessionEstablishment(
+      streamFeatures: streamFeatures,
+      iqCaller: iqCaller,
+    );
+
+    await _connection.open(domain: jid.domain);
+    return completer.future;
+  }
+
+  /// Send a stanza (alias for `send` so user-code reads naturally).
+  Future<void> sendStanza(Element stanza) => _connection.send(stanza);
+
+  /// Graceful disconnect.
+  Future<void> stop({Duration? timeout}) async {
+    await _connection.disconnect(timeout: timeout);
+    events.emit('offline', null);
+  }
+
+  /// Register a stream-features handler that performs the STARTTLS
+  /// upgrade when the server offers it.
+  void _installStartTls(
+    String host,
+    bool Function(X509Certificate)? onBadCertificate,
+  ) {
+    const nsTls = 'urn:ietf:params:xml:ns:xmpp-tls';
+    streamFeatures.use('starttls', nsTls, (ctx, next, feature) async {
+      final proceed = Completer<void>();
+      void onNonza(Object? raw, [Object? _]) {
+        if (raw is Element &&
+            raw.localName == 'proceed' &&
+            raw.getNS() == nsTls &&
+            !proceed.isCompleted) {
+          proceed.complete();
+        } else if (raw is Element &&
+            raw.localName == 'failure' &&
+            raw.getNS() == nsTls &&
+            !proceed.isCompleted) {
+          proceed.completeError(StateError('STARTTLS failed'));
+        }
+      }
+
+      events.on('nonza', onNonza);
+      try {
+        await _connection.send(Element('starttls', {'xmlns': nsTls}));
+        await proceed.future.timeout(const Duration(seconds: 10));
+      } finally {
+        events.off('nonza', onNonza);
+      }
+      final t = _connection.transport;
+      if (t is TcpTransport) {
+        await t.upgradeClient(host: host, onBadCertificate: onBadCertificate);
+      }
+      await _connection.restart();
+      return null;
+    });
+  }
+}

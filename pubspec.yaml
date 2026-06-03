@@ -1,0 +1,27 @@
+name: xmppx_workspace
+publish_to: none
+environment:
+  sdk: ^3.6.0
+
+workspace:
+  - packages/xmppx_xml
+  - packages/xmppx_jid
+  - packages/xmppx_events
+  - packages/xmppx_id
+  - packages/xmppx_error
+  - packages/xmppx_middleware
+  - packages/xmppx_iq
+  - packages/xmppx_connection
+  - packages/xmppx_connection_tcp
+  - packages/xmppx_stream_features
+  - packages/xmppx_sasl
+  - packages/xmppx_sasl_plain
+  - packages/xmppx_sasl_scram_sha1
+  - packages/xmppx_sasl_scram_sha256
+  - packages/xmppx_resource_binding
+  - packages/xmppx_session_establishment
+  - packages/xmppx_client
+  - packages/xmppx_server
+  - packages/xmppx_websocket
+  - packages/xmppx_bosh
+  - packages/xmppx_s2s

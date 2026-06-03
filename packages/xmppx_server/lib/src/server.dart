@@ -1,0 +1,2173 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:xmppx_connection/xmppx_connection.dart';
+import 'package:xmppx_connection_tcp/xmppx_connection_tcp.dart';
+import 'package:xmppx_events/xmppx_events.dart';
+import 'package:xmppx_jid/xmppx_jid.dart';
+import 'package:xmppx_xml/xmppx_xml.dart';
+
+import 'namespaces.dart';
+import 'block_store.dart';
+import 'message_archive.dart';
+import 'muc_service.dart';
+import 'offline_store.dart';
+import 'pep_store.dart';
+import 'private_xml_store.dart';
+import 'roster_store.dart';
+import 'server_stream.dart';
+import 'user_store.dart';
+import 'vcard_store.dart';
+
+/// XEP-0231 Bits of Binary blob: a small inline binary attachment
+/// addressable by content-id (cid).
+class BobBlob {
+  const BobBlob({required this.type, required this.base64, this.maxAge});
+
+  /// IANA media type, e.g. `image/png`.
+  final String type;
+
+  /// Base64-encoded payload (no whitespace).
+  final String base64;
+
+  /// Optional cache lifetime in seconds.
+  final int? maxAge;
+}
+
+/// XEP-0050 Ad-Hoc Command. A simple, single-step command identified
+/// by [node]. [execute] receives the requester JID and the raw
+/// `<command/>` element (which may carry a `<x type='submit'/>` form)
+/// and returns an optional payload `Element` to attach to the reply.
+class AdHocCommand {
+  const AdHocCommand({
+    required this.node,
+    required this.name,
+    required this.execute,
+  });
+  final String node;
+  final String name;
+  final Element? Function(JID requester, Element command) execute;
+}
+
+/// Minimal XMPP server: listens on a TCP port, accepts client streams,
+/// PLAIN-authenticates against [userStore], binds resources, and routes
+/// stanzas between locally-bound sessions.
+///
+/// Built-in handlers:
+///   * iq `urn:xmpp:ping` (XEP-0199)        → empty `<iq type='result'/>`
+///   * iq `http://jabber.org/protocol/disco#info` (XEP-0030)
+///                                          → identity + features
+///   * iq `jabber:iq:roster` get/set/remove → RFC 6121 §2 (in-memory),
+///                                            with roster pushes
+///   * presence: directed → routed; undirected → broadcast to user's
+///                                            other bound resources +
+///                                            cached as "last presence"
+class Server {
+  Server({
+    required this.domain,
+    required this.userStore,
+    RosterStore? rosterStore,
+    OfflineStore? offlineStore,
+    VCardStore? vcardStore,
+    PrivateXmlStore? privateXmlStore,
+    PepStore? pepStore,
+    MessageArchive? archive,
+    BlockStore? blockStore,
+    MucService? mucService,
+    SecurityContext? tlsContext,
+    bool tlsRequired = true,
+    String identityName = 'xmppx',
+    String identityCategory = 'server',
+    String identityType = 'im',
+    String softwareName = 'xmppx',
+    String softwareVersion = '0.1.0',
+    String? softwareOs,
+    Map<String, List<String>>? contactAddresses,
+    List<Map<String, String>>? externalServices,
+    Map<String, BobBlob>? bobBlobs,
+    List<AdHocCommand>? adHocCommands,
+    this.inBandRegistration = false,
+  }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
+       offlineStore = offlineStore ?? OfflineStore.inMemory(),
+       vcardStore = vcardStore ?? VCardStore.inMemory(),
+       privateXmlStore = privateXmlStore ?? PrivateXmlStore.inMemory(),
+       pepStore = pepStore ?? PepStore.inMemory(),
+       archive = archive ?? MessageArchive.inMemory(),
+       blockStore = blockStore ?? BlockStore.inMemory(),
+       mucService = mucService,
+       tlsContext = tlsContext,
+       tlsRequired = tlsRequired,
+       _identityName = identityName,
+       _identityCategory = identityCategory,
+       _identityType = identityType,
+       _softwareName = softwareName,
+       _softwareVersion = softwareVersion,
+       _softwareOs = softwareOs ?? Platform.operatingSystem,
+       _contactAddresses = contactAddresses ?? const {},
+       _externalServices = externalServices ?? const [],
+       _bobBlobs = bobBlobs ?? const {},
+       _adHocCommands = {
+         for (final c in adHocCommands ?? const <AdHocCommand>[]) c.node: c,
+       },
+       _startedAt = DateTime.now();
+
+  final String domain;
+  final UserStore userStore;
+  final RosterStore rosterStore;
+  final OfflineStore offlineStore;
+  final VCardStore vcardStore;
+  final PrivateXmlStore privateXmlStore;
+  final PepStore pepStore;
+  final MessageArchive archive;
+  final BlockStore blockStore;
+  final MucService? mucService;
+  final SecurityContext? tlsContext;
+  final bool tlsRequired;
+  final bool inBandRegistration;
+  final String _identityName;
+  final String _identityCategory;
+  final String _identityType;
+  final String _softwareName;
+  final String _softwareVersion;
+  final String _softwareOs;
+
+  /// XEP-0157 contact-addresses form, keyed by field-var
+  /// (e.g. 'admin-addresses', 'abuse-addresses', 'support-addresses').
+  final Map<String, List<String>> _contactAddresses;
+
+  /// XEP-0215 external services (each is a map of `<service/>` attrs:
+  /// host, port, transport, type, name, username, password, ...).
+  final List<Map<String, String>> _externalServices;
+
+  /// XEP-0231 Bits of Binary blobs keyed by content-id (cid).
+  final Map<String, BobBlob> _bobBlobs;
+
+  /// XEP-0050 Ad-Hoc Commands keyed by node.
+  final Map<String, AdHocCommand> _adHocCommands;
+  final DateTime _startedAt;
+  final Emitter events = Emitter();
+
+  /// `bare-JID-string → list of bound full-JID sessions`.
+  final Map<String, List<ServerStream>> _sessions = {};
+
+  /// Last broadcast presence per session, keyed by full JID string.
+  final Map<String, Element> _lastPresence = {};
+
+  /// Last logout time per bare JID, for XEP-0012 last activity queries.
+  final Map<String, DateTime> _lastLogout = {};
+
+  /// Monotonic counter for XEP-0359 stanza-id minting.
+  int _sidCounter = 0;
+
+  /// XEP-0198 §5 resumable streams keyed by SM id.
+  final Map<String, ServerStream> _resumableById = {};
+  final Map<String, Timer> _resumeTimers = {};
+  static const Duration _resumeTimeout = Duration(seconds: 600);
+
+  ServerSocket? _ss;
+  bool get isListening => _ss != null;
+  int get port => _ss?.port ?? 0;
+  String get address => _ss?.address.address ?? '';
+
+  /// disco#info features advertised on the server JID.
+  List<String> get discoFeatures => [
+    nsDiscoInfo,
+    nsDiscoItems,
+    nsPing,
+    nsRoster,
+    nsVCard,
+    nsLast,
+    nsPrivate,
+    nsMam,
+    nsBlocking,
+    nsEntityTime,
+    nsVersion,
+    nsRsm,
+    nsCarbons2,
+    nsReceipts,
+    nsChatStates,
+    nsSid,
+    nsLmc,
+    nsChatMarkers,
+    nsHints,
+    nsForward,
+    nsOfflineDelay,
+    nsJingleMsg,
+    nsXConference,
+    nsOob,
+    nsAttention,
+    nsCsi,
+    nsSpoiler,
+    nsFallback,
+    nsReactions,
+    nsReply,
+    nsOccupantId,
+    nsIdle,
+    nsEme,
+    nsAddress,
+    nsExtDisco,
+    nsBob,
+    nsRosterX,
+    nsSecLabel,
+    nsAmp,
+    nsCommands,
+    nsHttpAuth,
+    nsRtt,
+    nsJsonContainer,
+    nsVCardUpdate,
+    nsJingle,
+    nsJingleFt,
+    nsJingleRtp,
+    nsJingleIceUdp,
+    nsJingleS5b,
+    nsJingleIbb,
+    nsPubsub,
+    '$nsPubsub#publish',
+    '$nsPubsub#auto-create',
+    '$nsPubsub#retract-items',
+    '$nsPubsub#persistent-items',
+    if (inBandRegistration) nsRegister,
+  ];
+
+  Iterable<ServerStream> get sessions sync* {
+    for (final list in _sessions.values) {
+      yield* list;
+    }
+  }
+
+  Future<void> listen({String host = '0.0.0.0', int port = 5222}) async {
+    if (_ss != null) {
+      throw StateError('Server already listening on ${_ss!.port}');
+    }
+    final ss = await ServerSocket.bind(host, port);
+    _ss = ss;
+    ss.listen(
+      _onSocket,
+      onError: (Object e, StackTrace _) {
+        events.emit('error', e);
+      },
+    );
+    events.emit('listening', port);
+  }
+
+  void _onSocket(Socket socket) {
+    socket.setOption(SocketOption.tcpNoDelay, true);
+    acceptTransport(TcpTransport.fromSocket(socket));
+  }
+
+  /// Hook invoked from `_routeUnicast` when a stanza's recipient is on a
+  /// non-local domain. An s2s manager assigns this; if it is `null`,
+  /// remote-bound stanzas are bounced as `remote-server-not-found`.
+  void Function(Element stanza, JID from)? remoteRouter;
+
+  /// Inject a stanza that arrived from an authenticated peer s2s
+  /// connection into the normal local routing pipeline. The s2s manager
+  /// must only call this after the peer's `from` domain has been
+  /// dialback-verified.
+  void routeRemoteInbound(Element stanza, JID from) {
+    _route(stanza, from);
+  }
+
+  /// Attach an externally-created [Transport] (e.g. WebSocket bridge) as a
+  /// new client session, with the same routing / SM / resumption wiring as
+  /// a freshly-accepted TCP socket.
+  ServerStream acceptTransport(Transport transport) {
+    final stream = ServerStream(
+      transport: transport,
+      domain: domain,
+      userStore: userStore,
+      onStanza: _route,
+      tlsContext: tlsContext,
+      tlsRequired: tlsRequired,
+      inBandRegistration: inBandRegistration,
+      resumeLookup: _lookupResumable,
+      onResumed: _onResumed,
+    );
+    stream.events.on('online', (Object? j, [Object? _]) {
+      if (j is JID) {
+        _sessions.putIfAbsent(j.bare().toString(), () => []).add(stream);
+        events.emit('session', stream);
+      }
+    });
+    stream.events.on('resumable', (Object? id, [Object? _]) {
+      if (id is String) {
+        _resumableById[id] = stream;
+        _resumeTimers[id] = Timer(_resumeTimeout, () {
+          if (_resumableById.remove(id) != null) {
+            _resumeTimers.remove(id);
+            _terminateSession(stream);
+          }
+        });
+      }
+    });
+    stream.events.on('end', (_, [__]) => _terminateSession(stream));
+    events.emit('connection', stream);
+    return stream;
+  }
+
+  ServerStream? _lookupResumable(String previd, String user) {
+    final s = _resumableById[previd];
+    if (s == null) return null;
+    if (s.boundJid?.local != user) return null;
+    return s;
+  }
+
+  void _onResumed(ServerStream oldStream, ServerStream newStream) {
+    final jid = oldStream.boundJid;
+    if (jid != null) {
+      final key = jid.bare().toString();
+      final list = _sessions[key];
+      if (list != null) {
+        list.remove(oldStream);
+        if (!list.contains(newStream)) list.add(newStream);
+      } else {
+        _sessions[key] = [newStream];
+      }
+      events.emit('session', newStream);
+    }
+    final id = oldStream.smId;
+    if (id != null) {
+      _resumableById.remove(id);
+      _resumeTimers.remove(id)?.cancel();
+    }
+  }
+
+  void _terminateSession(ServerStream stream) {
+    final jid = stream.boundJid;
+    if (jid == null) return;
+    final key = jid.bare().toString();
+    final wasAvailable = _lastPresence.remove(jid.toString()) != null;
+    final list = _sessions[key];
+    if (list != null) {
+      list.remove(stream);
+      if (list.isEmpty) {
+        _sessions.remove(key);
+        _lastLogout[key] = DateTime.now();
+      }
+    }
+    mucService?.removeSession(jid, _deliverToJid);
+    if (wasAvailable) {
+      final unav = Element('presence', {
+        'type': 'unavailable',
+        'from': jid.toString(),
+      });
+      final own = _sessions[key];
+      if (own != null) {
+        for (final s in own) {
+          unawaited(s.deliver(unav));
+        }
+      }
+      for (final it in rosterStore.get(key)) {
+        if (it.subscription == Subscription.from ||
+            it.subscription == Subscription.both) {
+          _deliverToJid(it.jid, unav);
+        }
+      }
+    }
+  }
+
+  // -- routing -------------------------------------------------------------
+
+  void _route(Element stanza, JID from) {
+    // XEP-0033: messages carrying <addresses> are expanded into one
+    // copy per address. Bcc addresses are hidden from non-bcc copies
+    // and from each other (each bcc recipient sees only itself).
+    if (stanza.name == 'message') {
+      final addrs = stanza.getChild('addresses', nsAddress);
+      if (addrs != null) {
+        _multicast(stanza, from, addrs);
+        return;
+      }
+    }
+    _routeUnicast(stanza, from);
+  }
+
+  void _routeUnicast(Element stanza, JID from) {
+    stanza.attrs['from'] = from.toString();
+    final to = stanza.attrs['to'];
+
+    // MUC subdomain takes precedence.
+    final muc = mucService;
+    if (muc != null && to != null && to.isNotEmpty) {
+      final toJid = parseJid(to);
+      if (toJid.domain == muc.host) {
+        // disco#info / disco#items on MUC host or rooms are handled here
+        // (the MucService itself only deals with presence + messages).
+        if (stanza.name == 'iq' && stanza.attrs['type'] == 'get') {
+          final di = stanza.getChild('query', nsDiscoInfo);
+          if (di != null) {
+            _replyMucDiscoInfo(from, stanza, toJid);
+            return;
+          }
+          final dit = stanza.getChild('query', nsDiscoItems);
+          if (dit != null) {
+            _replyMucDiscoItems(from, stanza, toJid);
+            return;
+          }
+        }
+        if (muc.dispatch(stanza, from, _deliverToJid)) return;
+        if (stanza.name == 'iq') {
+          _replyIqError(
+            from,
+            stanza.attrs['id'] ?? '',
+            'service-unavailable',
+            'cancel',
+          );
+        } else {
+          events.emit('drop', stanza);
+        }
+        return;
+      }
+    }
+
+    // Presence subscription stanzas are server-mediated even when
+    // addressed to another user (RFC 6121 §3).
+    if (stanza.name == 'presence') {
+      final t = stanza.attrs['type'];
+      if (t == 'subscribe' ||
+          t == 'subscribed' ||
+          t == 'unsubscribe' ||
+          t == 'unsubscribed') {
+        if (to != null && to.isNotEmpty) {
+          _handlePresenceSubscription(stanza, from, t!);
+          return;
+        }
+      }
+    }
+
+    // Server-targeted: empty `to`, or `to` == server domain.
+    if (to == null || to.isEmpty || to == domain) {
+      // XEP-0163: a pubsub iq with no 'to' is implicitly addressed to
+      // the sender's own bare JID. Rewrite and fall through so the
+      // bare-user-JID pubsub interceptor below handles it.
+      if (stanza.name == 'iq' &&
+          stanza.getChild('pubsub', nsPubsub) != null) {
+        stanza.attrs['to'] = from.bare().toString();
+      } else {
+        _handleServerTargeted(stanza, from);
+        return;
+      }
+    }
+
+    final toJid = parseJid(stanza.attrs['to']!);
+
+    // Remote domain: hand off to the s2s router if one is registered;
+    // otherwise bounce so the sender doesn't think delivery succeeded.
+    if (toJid.domain != domain) {
+      final router = remoteRouter;
+      if (router != null) {
+        router(stanza, from);
+      } else {
+        _bounceRemoteUnreachable(stanza, from);
+      }
+      return;
+    }
+
+    // XEP-0191: outbound stanza from a user to one of their blocked
+    // contacts is rejected (messages/iq) or silently dropped (presence).
+    if (toJid.domain == domain &&
+        blockStore.isBlocked(from.bare().toString(), toJid.bare().toString())) {
+      if (stanza.name == 'message' || stanza.name == 'iq') {
+        _bounceBlocked(from, stanza);
+      } else {
+        events.emit('drop', stanza);
+      }
+      return;
+    }
+
+    // XEP-0191: inbound stanza to a user from one of their blocked
+    // contacts (different user). Messages and iqs bounce with
+    // <service-unavailable/>; presence dropped.
+    if (toJid.domain == domain) {
+      final senderBare = from.bare().toString();
+      final recipBare = toJid.bare().toString();
+      if (senderBare != recipBare &&
+          blockStore.isBlocked(recipBare, senderBare)) {
+        if (stanza.name == 'message' || stanza.name == 'iq') {
+          _bounceServiceUnavailable(from, stanza);
+        } else {
+          events.emit('drop', stanza);
+        }
+        return;
+      }
+    }
+
+    // iq queries to a bare user JID for vcard/last are answered by the
+    // server, not forwarded to the user (XEP-0054 §4.2, XEP-0012 §2).
+    if (stanza.name == 'iq' && toJid.domain == domain) {
+      final t = stanza.attrs['type'];
+      if (t == 'get') {
+        final vc = stanza.getChild('vCard', nsVCard);
+        if (vc != null) {
+          _replyVCardGet(from, stanza, toJid);
+          return;
+        }
+        final last = stanza.getChild('query', nsLast);
+        if (last != null) {
+          _replyLastUser(from, stanza, toJid);
+          return;
+        }
+      }
+      // XEP-0060/0163 PEP: pubsub iqs addressed to a bare user JID are
+      // handled by the server's per-user PEP node store.
+      final ps = stanza.getChild('pubsub', nsPubsub);
+      if (ps != null) {
+        _handlePep(from, stanza, toJid, ps);
+        return;
+      }
+    }
+
+    // XEP-0359: stamp <stanza-id by=domain id=...> on chat/normal messages
+    // before any archive or delivery so every copy carries the same id.
+    if (stanza.name == 'message') {
+      final mtype = stanza.attrs['type'];
+      if (mtype == null || mtype == 'chat' || mtype == 'normal') {
+        _stampStanzaId(stanza);
+      }
+    }
+
+    // XEP-0079 Advanced Message Processing: if the message carries an
+    // <amp/> directive, match each rule against the actual delivery
+    // outcome and apply the first matching action. Returns true when
+    // the action consumed the stanza (drop/error) and routing stops.
+    if (stanza.name == 'message') {
+      final amp = stanza.getChild('amp', nsAmp);
+      if (amp != null && amp.attrs['status'] == null) {
+        final hasLocal =
+            _sessions[toJid.bare().toString()]?.isNotEmpty ?? false;
+        final delivery = hasLocal ? 'direct' : 'stored';
+        if (_applyAmp(stanza, from, toJid, amp, delivery)) return;
+      }
+    }
+
+    final bareKey = toJid.bare().toString();
+    final list = _sessions[bareKey];
+    if (list == null || list.isEmpty) {
+      if (stanza.name == 'message') {
+        final mtype = stanza.attrs['type'];
+        if (mtype == null || mtype == 'chat' || mtype == 'normal') {
+          // Archive to sender's archive even though recipient is offline.
+          _archiveMessage(stanza, from.bare().toString(), bareKey);
+          offlineStore.enqueue(bareKey, stanza);
+          events.emit('offline', stanza);
+          return;
+        }
+      }
+      events.emit('drop', stanza);
+      return;
+    }
+    if (stanza.name == 'message') {
+      final mtype = stanza.attrs['type'];
+      if (mtype == null || mtype == 'chat' || mtype == 'normal') {
+        _archiveMessage(stanza, from.bare().toString(), bareKey);
+      }
+    }
+    if (toJid.resource.isNotEmpty) {
+      for (final s in list) {
+        if (s.boundJid?.resource == toJid.resource) {
+          unawaited(s.deliver(stanza));
+          if (stanza.name == 'message') {
+            _forkCarbons(
+              stanza,
+              sender: from,
+              recipientBare: bareKey,
+              deliveredResource: toJid.resource,
+            );
+          }
+          return;
+        }
+      }
+      events.emit('drop', stanza);
+      return;
+    }
+    for (final s in list) {
+      unawaited(s.deliver(stanza));
+    }
+    if (stanza.name == 'message') {
+      _forkCarbons(
+        stanza,
+        sender: from,
+        recipientBare: bareKey,
+        recipientBroadcast: true,
+      );
+    }
+  }
+
+  /// XEP-0079 AMP processor (deliver-condition subset).
+  ///
+  /// [delivery] is the actual delivery mode this server would use for
+  /// this stanza: `direct` if the recipient has at least one live
+  /// session, otherwise `stored` (will go to the offline queue).
+  ///
+  /// Iterates rules in document order and applies the first one whose
+  /// `condition='deliver'` value matches [delivery]. Returns true when
+  /// the action consumed the stanza (drop/error); the caller must then
+  /// stop routing. Returns false when the stanza should continue (no
+  /// match, or action was notify/alert which only emits a side-band
+  /// notification to the sender).
+  bool _applyAmp(
+    Element stanza,
+    JID from,
+    JID to,
+    Element amp,
+    String delivery,
+  ) {
+    Element? matched;
+    String? matchedAction;
+    for (final r in amp.getChildren('rule').whereType<Element>()) {
+      if (r.attrs['condition'] != 'deliver') continue;
+      if (r.attrs['value'] != delivery) continue;
+      matched = r;
+      matchedAction = r.attrs['action'];
+      break;
+    }
+    if (matched == null) return false;
+    switch (matchedAction) {
+      case 'drop':
+        events.emit('amp-drop', stanza);
+        return true;
+      case 'error':
+        _bounceAmpError(stanza, from, matched);
+        return true;
+      case 'notify':
+      case 'alert':
+        _emitAmpNotification(stanza, from, to, matched, matchedAction!);
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  void _bounceAmpError(Element original, JID sender, Element rule) {
+    final err = Element('message', {
+      'type': 'error',
+      'from': domain,
+      'to': sender.toString(),
+      if (original.attrs['id'] != null) 'id': original.attrs['id']!,
+    });
+    final ampCopy = err.c('amp', {
+      'xmlns': nsAmp,
+      'status': 'error',
+      'from': sender.toString(),
+      if (original.attrs['to'] != null) 'to': original.attrs['to']!,
+    });
+    ampCopy.appendChild(_cloneElement(rule));
+    final e = err.c('error', {'type': 'modify', 'code': '500'});
+    e.c('undefined-condition', {
+      'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas',
+    });
+    final fr = e.c('failed-rules', {'xmlns': nsAmpErrors});
+    fr.appendChild(_cloneElement(rule));
+    _deliverToJid(sender, err);
+  }
+
+  void _emitAmpNotification(
+    Element original,
+    JID sender,
+    JID recipient,
+    Element rule,
+    String status,
+  ) {
+    final note = Element('message', {
+      'from': domain,
+      'to': sender.toString(),
+      if (original.attrs['id'] != null) 'id': original.attrs['id']!,
+    });
+    final ampCopy = note.c('amp', {
+      'xmlns': nsAmp,
+      'status': status,
+      'from': sender.toString(),
+      'to': recipient.toString(),
+    });
+    ampCopy.appendChild(_cloneElement(rule));
+    _deliverToJid(sender, note);
+  }
+
+  /// XEP-0033 multicast expansion. For each `<address>` in [addresses],
+  /// route a copy of [original] with `to` set to that address.
+  /// - to/cc recipients see all to+cc entries (bcc stripped)
+  /// - each bcc recipient sees only its own `<address type='bcc'/>`
+  void _multicast(Element original, JID from, Element addresses) {
+    final all = addresses.getChildren('address');
+    final visible = all.where((a) {
+      final t = a.attrs['type'];
+      return t == 'to' || t == 'cc';
+    }).toList();
+    final bccs = all.where((a) => a.attrs['type'] == 'bcc').toList();
+
+    Element makeCopy({String? bccTarget}) {
+      final copy = _cloneElement(original);
+      final addrsCopy = copy.getChild('addresses', nsAddress)!;
+      addrsCopy.children.clear();
+      for (final v in visible) {
+        addrsCopy.appendChild(_cloneElement(v));
+      }
+      if (bccTarget != null) {
+        addrsCopy.appendChild(
+          Element('address', {'type': 'bcc', 'jid': bccTarget}),
+        );
+      }
+      return copy;
+    }
+
+    for (final addr in visible) {
+      final jid = addr.attrs['jid'];
+      if (jid == null || jid.isEmpty) continue;
+      final copy = makeCopy();
+      copy.attrs['to'] = jid;
+      _routeUnicast(copy, from);
+    }
+    for (final addr in bccs) {
+      final jid = addr.attrs['jid'];
+      if (jid == null || jid.isEmpty) continue;
+      final copy = makeCopy(bccTarget: jid);
+      copy.attrs['to'] = jid;
+      _routeUnicast(copy, from);
+    }
+  }
+
+  void _handleServerTargeted(Element stanza, JID from) {
+    switch (stanza.name) {
+      case 'iq':
+        _handleServerIq(stanza, from);
+      case 'presence':
+        _handleSelfPresence(stanza, from);
+      case 'message':
+        events.emit('drop', stanza);
+      default:
+        events.emit('drop', stanza);
+    }
+  }
+
+  // -- iq dispatch ---------------------------------------------------------
+
+  void _handleServerIq(Element iq, JID from) {
+    final type = iq.attrs['type'];
+    final id = iq.attrs['id'] ?? '';
+    if (type != 'get' && type != 'set') {
+      events.emit('drop', iq);
+      return;
+    }
+
+    final discoQ = iq.getChild('query', nsDiscoInfo);
+    if (discoQ != null && type == 'get') {
+      _replyDiscoInfo(from, id);
+      return;
+    }
+
+    final discoItemsQ = iq.getChild('query', nsDiscoItems);
+    if (discoItemsQ != null && type == 'get') {
+      _replyDiscoItems(from, id, discoItemsQ.attrs['node']);
+      return;
+    }
+
+    final ping = iq.getChild('ping', nsPing);
+    if (ping != null && type == 'get') {
+      _replyEmptyResult(from, id);
+      return;
+    }
+
+    final rosterQ = iq.getChild('query', nsRoster);
+    if (rosterQ != null) {
+      if (type == 'get') {
+        _replyRoster(from, id, rosterQ);
+      } else {
+        _applyRosterSet(from, id, rosterQ);
+      }
+      return;
+    }
+
+    final vc = iq.getChild('vCard', nsVCard);
+    if (vc != null) {
+      if (type == 'get') {
+        _replyVCardSelf(from, id);
+      } else {
+        _applyVCardSet(from, id, vc);
+      }
+      return;
+    }
+
+    final lastQ = iq.getChild('query', nsLast);
+    if (lastQ != null && type == 'get') {
+      _replyLastServer(from, id);
+      return;
+    }
+
+    final privQ = iq.getChild('query', nsPrivate);
+    if (privQ != null) {
+      if (type == 'get') {
+        _replyPrivateGet(from, id, privQ);
+      } else {
+        _applyPrivateSet(from, id, privQ);
+      }
+      return;
+    }
+
+    final mamQ = iq.getChild('query', nsMam);
+    if (mamQ != null && type == 'set') {
+      _runMamQuery(from, id, mamQ);
+      return;
+    }
+
+    final timeQ = iq.getChild('time', nsEntityTime);
+    if (timeQ != null && type == 'get') {
+      _replyEntityTime(from, id);
+      return;
+    }
+
+    final verQ = iq.getChild('query', nsVersion);
+    if (verQ != null && type == 'get') {
+      _replySoftwareVersion(from, id);
+      return;
+    }
+
+    final blocklistQ = iq.getChild('blocklist', nsBlocking);
+    if (blocklistQ != null && type == 'get') {
+      _replyBlocklist(from, id);
+      return;
+    }
+    final blockQ = iq.getChild('block', nsBlocking);
+    if (blockQ != null && type == 'set') {
+      _applyBlock(from, id, blockQ);
+      return;
+    }
+    final unblockQ = iq.getChild('unblock', nsBlocking);
+    if (unblockQ != null && type == 'set') {
+      _applyUnblock(from, id, unblockQ);
+      return;
+    }
+
+    final carbonsEnable = iq.getChild('enable', nsCarbons2);
+    if (carbonsEnable != null && type == 'set') {
+      _setCarbons(from, id, true);
+      return;
+    }
+    final carbonsDisable = iq.getChild('disable', nsCarbons2);
+    if (carbonsDisable != null && type == 'set') {
+      _setCarbons(from, id, false);
+      return;
+    }
+
+    final servicesQ = iq.getChild('services', nsExtDisco);
+    if (servicesQ != null && type == 'get') {
+      _replyExtServices(from, id, servicesQ.attrs['type']);
+      return;
+    }
+    final credentialsQ = iq.getChild('credentials', nsExtDisco);
+    if (credentialsQ != null && type == 'get') {
+      _replyExtCredentials(from, id, credentialsQ);
+      return;
+    }
+
+    final bobData = iq.getChild('data', nsBob);
+    if (bobData != null && type == 'get') {
+      _replyBob(from, id, bobData);
+      return;
+    }
+
+    final cmd = iq.getChild('command', nsCommands);
+    if (cmd != null && type == 'set') {
+      _runAdHocCommand(from, id, cmd);
+      return;
+    }
+
+    _replyIqError(from, id, 'service-unavailable', 'cancel');
+  }
+
+  /// XEP-0215 services reply. Optional [filterType] narrows to one
+  /// type (e.g. 'stun', 'turn'). Empty list → empty `<services/>`.
+  void _replyExtServices(JID to, String id, String? filterType) {
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final svcs = iq.c('services', {'xmlns': nsExtDisco});
+    for (final s in _externalServices) {
+      if (filterType != null && s['type'] != filterType) continue;
+      svcs.c('service', Map<String, String>.from(s));
+    }
+    _deliverToJid(to, iq);
+  }
+
+  /// XEP-0215 credentials reply. Echoes each requested `<service/>`
+  /// with credentials filled in from the configured list (matched by
+  /// host+type). Unmatched requests are omitted from the reply.
+  void _replyExtCredentials(JID to, String id, Element credentialsQ) {
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final out = iq.c('credentials', {'xmlns': nsExtDisco});
+    for (final req in credentialsQ.getChildren('service')) {
+      if (req is! Element) continue;
+      final host = req.attrs['host'];
+      final t = req.attrs['type'];
+      final match = _externalServices.firstWhere(
+        (s) => s['host'] == host && s['type'] == t,
+        orElse: () => const <String, String>{},
+      );
+      if (match.isEmpty) continue;
+      out.c('service', Map<String, String>.from(match));
+    }
+    _deliverToJid(to, iq);
+  }
+
+  /// XEP-0231 reply: returns the configured blob, or item-not-found.
+  void _replyBob(JID to, String id, Element req) {
+    final cid = req.attrs['cid'];
+    final blob = cid == null ? null : _bobBlobs[cid];
+    if (blob == null) {
+      _replyIqError(to, id, 'item-not-found', 'cancel');
+      return;
+    }
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final attrs = <String, String>{
+      'xmlns': nsBob,
+      'cid': cid!,
+      'type': blob.type,
+    };
+    if (blob.maxAge != null) attrs['max-age'] = blob.maxAge.toString();
+    iq.c('data', attrs).t(blob.base64);
+    _deliverToJid(to, iq);
+  }
+
+  void _replyEmptyResult(JID to, String id) {
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    _deliverToJid(to, iq);
+  }
+
+  /// XEP-0157 server-info form. Appended to the server's disco#info
+  /// reply when any contact-address field is configured.
+  void _appendServerInfoForm(Element query) {
+    if (_contactAddresses.isEmpty) return;
+    final hasAny = _contactAddresses.values.any((v) => v.isNotEmpty);
+    if (!hasAny) return;
+    final x = query.c('x', {'xmlns': nsXData, 'type': 'result'});
+    final ft = x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'});
+    ft.c('value').t(nsServerInfo);
+    final ordered = _contactAddresses.keys.toList()..sort();
+    for (final fieldVar in ordered) {
+      final addrs = _contactAddresses[fieldVar] ?? const <String>[];
+      if (addrs.isEmpty) continue;
+      final f = x.c('field', {'var': fieldVar, 'type': 'list-multi'});
+      for (final a in addrs) {
+        f.c('value').t(a);
+      }
+    }
+  }
+
+  void _replyDiscoInfo(JID to, String id) {
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final q = iq.c('query', {'xmlns': nsDiscoInfo});
+    q.c('identity', {
+      'category': _identityCategory,
+      'type': _identityType,
+      'name': _identityName,
+    });
+    for (final f in discoFeatures) {
+      q.c('feature', {'var': f});
+    }
+    _appendServerInfoForm(q);
+    _deliverToJid(to, iq);
+  }
+
+  void _replyRoster(JID to, String id, [Element? query]) {
+    final ownerBare = to.bare().toString();
+    final currentVer = rosterStore.version(ownerBare);
+    final clientVer = query?.attrs['ver'];
+    // XEP-0237: if the client's version matches, return an empty
+    // result iq; the client may rely on cached roster + any future
+    // pushes.
+    if (clientVer != null && clientVer == currentVer) {
+      _replyEmptyResult(to, id);
+      return;
+    }
+    final items = rosterStore.get(ownerBare);
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final q = iq.c('query', {'xmlns': nsRoster, 'ver': currentVer});
+    for (final it in items) {
+      q.appendChild(it.toXml());
+    }
+    _deliverToJid(to, iq);
+  }
+
+  void _applyRosterSet(JID owner, String id, Element query) {
+    final ownerBare = owner.bare().toString();
+    final items = query.getChildren('item');
+    for (final item in items) {
+      final jidAttr = item.attrs['jid'];
+      if (jidAttr == null || jidAttr.isEmpty) continue;
+      final contact = parseJid(jidAttr).bare();
+      if (item.attrs['subscription'] == 'remove') {
+        if (rosterStore.remove(ownerBare, contact.toString())) {
+          _pushRosterRemove(ownerBare, contact);
+        }
+        continue;
+      }
+      final existing = rosterStore.getItem(ownerBare, contact.toString());
+      final ri = RosterItem(
+        jid: contact,
+        name: item.attrs['name'] ?? existing?.name,
+        subscription: existing?.subscription ?? Subscription.none,
+        groups: item.getChildren('group').map((g) => g.text),
+      );
+      rosterStore.put(ownerBare, ri);
+      _pushRosterItem(ownerBare, ri);
+    }
+    _replyEmptyResult(owner, id);
+  }
+
+  void _pushRosterItem(String ownerBare, RosterItem item) {
+    final sessions = _sessions[ownerBare];
+    if (sessions == null) return;
+    for (final s in sessions) {
+      final full = s.boundJid;
+      if (full == null) continue;
+      final iq = Element('iq', {
+        'type': 'set',
+        'id': 'push-${DateTime.now().microsecondsSinceEpoch}',
+        'to': full.toString(),
+      });
+      iq
+          .c('query', {
+            'xmlns': nsRoster,
+            'ver': rosterStore.version(ownerBare),
+          })
+          .appendChild(item.toXml());
+      unawaited(s.deliver(iq));
+    }
+  }
+
+  void _pushRosterRemove(String ownerBare, JID contact) {
+    final sessions = _sessions[ownerBare];
+    if (sessions == null) return;
+    for (final s in sessions) {
+      final full = s.boundJid;
+      if (full == null) continue;
+      final iq = Element('iq', {
+        'type': 'set',
+        'id': 'push-${DateTime.now().microsecondsSinceEpoch}',
+        'to': full.toString(),
+      });
+      iq
+          .c('query', {
+            'xmlns': nsRoster,
+            'ver': rosterStore.version(ownerBare),
+          })
+          .c('item', {'jid': contact.toString(), 'subscription': 'remove'});
+      unawaited(s.deliver(iq));
+    }
+  }
+
+  void _replyIqError(JID to, String id, String condition, String type) {
+    final iq = Element('iq', {
+      'type': 'error',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final err = iq.c('error', {'type': type});
+    err.c(condition, {'xmlns': nsStanzas});
+    _deliverToJid(to, iq);
+  }
+
+  // -- vCard (XEP-0054) ----------------------------------------------------
+
+  void _replyVCardSelf(JID to, String id) {
+    final bare = to.bare().toString();
+    final stored = vcardStore.get(bare);
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    iq.appendChild(_cloneOrEmptyVCard(stored));
+    _deliverToJid(to, iq);
+  }
+
+  void _replyVCardGet(JID requester, Element iq, JID targetJid) {
+    final id = iq.attrs['id'] ?? '';
+    final stored = vcardStore.get(targetJid.bare().toString());
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': targetJid.bare().toString(),
+      'to': requester.toString(),
+    });
+    reply.appendChild(_cloneOrEmptyVCard(stored));
+    _deliverToJid(requester, reply);
+  }
+
+  // -- XEP-0163 Personal Eventing Protocol --------------------------------
+
+  /// Dispatch a `<pubsub xmlns=nsPubsub>` iq addressed to the owner's
+  /// bare JID. Supports publish, retract, items get.
+  void _handlePep(JID from, Element iq, JID owner, Element pubsub) {
+    final id = iq.attrs['id'] ?? '';
+    final type = iq.attrs['type'];
+    final ownerBare = owner.bare().toString();
+    final fromBare = from.bare().toString();
+
+    final publish = pubsub.getChild('publish');
+    if (type == 'set' && publish != null) {
+      if (fromBare != ownerBare) {
+        _replyIqError(from, id, 'forbidden', 'auth');
+        return;
+      }
+      final node = publish.attrs['node'];
+      if (node == null || node.isEmpty) {
+        _replyIqError(from, id, 'bad-request', 'modify');
+        return;
+      }
+      final itemEl = publish.getChild('item');
+      if (itemEl == null) {
+        _replyIqError(from, id, 'bad-request', 'modify');
+        return;
+      }
+      final payload = itemEl.children.whereType<Element>().firstOrNull;
+      if (payload == null) {
+        _replyIqError(from, id, 'bad-request', 'modify');
+        return;
+      }
+      final itemId = (itemEl.attrs['id']?.isNotEmpty ?? false)
+          ? itemEl.attrs['id']!
+          : 'pep-${++_sidCounter}-${DateTime.now().microsecondsSinceEpoch}';
+      pepStore.publish(
+        ownerBare: ownerBare,
+        node: node,
+        itemId: itemId,
+        payload: _cloneElement(payload),
+      );
+      // iq result echoes the published item id.
+      final reply = Element('iq', {
+        'type': 'result',
+        'id': id,
+        'from': ownerBare,
+        'to': from.toString(),
+      });
+      reply
+          .c('pubsub', {'xmlns': nsPubsub})
+          .c('publish', {'node': node})
+          .c('item', {'id': itemId});
+      _deliverToJid(from, reply);
+      _broadcastPepEvent(owner, node, itemId, payload);
+      return;
+    }
+
+    final retract = pubsub.getChild('retract');
+    if (type == 'set' && retract != null) {
+      if (fromBare != ownerBare) {
+        _replyIqError(from, id, 'forbidden', 'auth');
+        return;
+      }
+      final node = retract.attrs['node'];
+      final itemEl = retract.getChild('item');
+      final itemId = itemEl?.attrs['id'];
+      if (node == null || itemId == null) {
+        _replyIqError(from, id, 'bad-request', 'modify');
+        return;
+      }
+      pepStore.retract(ownerBare: ownerBare, node: node, itemId: itemId);
+      _replyEmptyResult(from, id);
+      return;
+    }
+
+    final itemsQ = pubsub.getChild('items');
+    if (type == 'get' && itemsQ != null) {
+      if (!_canSeePep(ownerBare: ownerBare, requesterBare: fromBare)) {
+        _replyIqError(from, id, 'forbidden', 'auth');
+        return;
+      }
+      final node = itemsQ.attrs['node'];
+      if (node == null || node.isEmpty) {
+        _replyIqError(from, id, 'bad-request', 'modify');
+        return;
+      }
+      final maxStr = itemsQ.attrs['max_items'];
+      final max = maxStr == null ? null : int.tryParse(maxStr);
+      final items = pepStore.items(
+        ownerBare: ownerBare,
+        node: node,
+        max: max,
+      );
+      final reply = Element('iq', {
+        'type': 'result',
+        'id': id,
+        'from': ownerBare,
+        'to': from.toString(),
+      });
+      final out = reply
+          .c('pubsub', {'xmlns': nsPubsub})
+          .c('items', {'node': node});
+      for (final it in items) {
+        final ie = out.c('item', {'id': it.id});
+        ie.appendChild(_cloneElement(it.payload));
+      }
+      _deliverToJid(from, reply);
+      return;
+    }
+
+    _replyIqError(from, id, 'feature-not-implemented', 'cancel');
+  }
+
+  bool _canSeePep({
+    required String ownerBare,
+    required String requesterBare,
+  }) {
+    if (ownerBare == requesterBare) return true;
+    for (final it in rosterStore.get(ownerBare)) {
+      if (it.jid.bare().toString() == requesterBare) {
+        return it.subscription == Subscription.from ||
+            it.subscription == Subscription.both;
+      }
+    }
+    return false;
+  }
+
+  void _broadcastPepEvent(
+    JID owner,
+    String node,
+    String itemId,
+    Element payload,
+  ) {
+    final ownerBare = owner.bare().toString();
+    final recipients = <String>{ownerBare};
+    for (final it in rosterStore.get(ownerBare)) {
+      if (it.subscription == Subscription.from ||
+          it.subscription == Subscription.both) {
+        recipients.add(it.jid.bare().toString());
+      }
+    }
+    for (final recipBare in recipients) {
+      final list = _sessions[recipBare];
+      if (list == null || list.isEmpty) continue;
+      final msg = Element('message', {
+        'from': ownerBare,
+        'to': recipBare,
+        'type': 'headline',
+      });
+      final event = msg.c('event', {'xmlns': nsPubsubEvent});
+      final items = event.c('items', {'node': node});
+      final ie = items.c('item', {'id': itemId});
+      ie.appendChild(_cloneElement(payload));
+      for (final s in list) {
+        unawaited(s.deliver(msg));
+      }
+    }
+  }
+
+  void _applyVCardSet(JID from, String id, Element vcard) {
+    vcardStore.put(from.bare().toString(), _cloneElement(vcard));
+    _replyEmptyResult(from, id);
+  }
+
+  Element _cloneOrEmptyVCard(Element? stored) {
+    if (stored != null) return _cloneElement(stored);
+    return Element('vCard', {'xmlns': nsVCard});
+  }
+
+  /// XEP-0153 §4.2: advisory hash of the user's PHOTO/BINVAL (sha1 hex),
+  /// or null when no vCard or no photo binary is stored.
+  String? _vcardPhotoHash(String bareJid) {
+    final vc = vcardStore.get(bareJid);
+    if (vc == null) return null;
+    final photo = vc.getChild('PHOTO');
+    if (photo == null) return null;
+    final binval = photo.getChild('BINVAL');
+    if (binval == null) return null;
+    final b64 = binval.text.replaceAll(RegExp(r'\s+'), '');
+    if (b64.isEmpty) return null;
+    final List<int> bytes;
+    try {
+      bytes = base64.decode(b64);
+    } on FormatException {
+      return null;
+    }
+    return sha1.convert(bytes).toString();
+  }
+
+  /// XEP-0153 §4.1: stamp `<x xmlns='vcard-temp:x:update'><photo>HASH</photo>
+  /// </x>` (empty `<photo/>` if no photo) on outgoing available presence.
+  /// Preserves any update element the client already added.
+  void _stampVCardPhoto(Element presence, String bareJid) {
+    if (presence.getChild('x', nsVCardUpdate) != null) return;
+    final x = Element('x', {'xmlns': nsVCardUpdate});
+    final hash = _vcardPhotoHash(bareJid);
+    if (hash != null) {
+      x.c('photo').t(hash);
+    } else {
+      x.c('photo');
+    }
+    presence.appendChild(x);
+  }
+
+  // -- last activity (XEP-0012) -------------------------------------------
+
+  void _replyLastServer(JID to, String id) {
+    final seconds = DateTime.now().difference(_startedAt).inSeconds;
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    iq.c('query', {'xmlns': nsLast, 'seconds': '$seconds'});
+    _deliverToJid(to, iq);
+  }
+
+  void _replyLastUser(JID requester, Element iq, JID targetJid) {
+    final id = iq.attrs['id'] ?? '';
+    final bare = targetJid.bare().toString();
+    final online = _sessions.containsKey(bare);
+    final seconds = online
+        ? 0
+        : (_lastLogout[bare] == null
+              ? 0
+              : DateTime.now().difference(_lastLogout[bare]!).inSeconds);
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': bare,
+      'to': requester.toString(),
+    });
+    reply.c('query', {'xmlns': nsLast, 'seconds': '$seconds'});
+    _deliverToJid(requester, reply);
+  }
+
+  // -- disco#items (XEP-0030) ---------------------------------------------
+
+  void _replyDiscoItems(JID to, String id, [String? node]) {
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final q = iq.c('query', {
+      'xmlns': nsDiscoItems,
+      if (node != null) 'node': node,
+    });
+    if (node == nsCommands) {
+      final names = _adHocCommands.keys.toList()..sort();
+      for (final n in names) {
+        final c = _adHocCommands[n]!;
+        q.c('item', {'jid': domain, 'node': c.node, 'name': c.name});
+      }
+    } else if (node == null) {
+      final muc = mucService;
+      if (muc != null) {
+        q.c('item', {'jid': muc.host, 'name': 'Chatrooms'});
+      }
+    }
+    _deliverToJid(to, iq);
+  }
+
+  /// XEP-0050 single-step command runner. Looks up [cmd]'s `node`,
+  /// runs the registered handler, and replies `status='completed'`
+  /// with any returned payload. Unknown node → item-not-found.
+  void _runAdHocCommand(JID from, String id, Element cmd) {
+    final node = cmd.attrs['node'];
+    final handler = node == null ? null : _adHocCommands[node];
+    if (handler == null) {
+      _replyIqError(from, id, 'item-not-found', 'cancel');
+      return;
+    }
+    Element? payload;
+    try {
+      payload = handler.execute(from, cmd);
+    } catch (_) {
+      _replyIqError(from, id, 'internal-server-error', 'wait');
+      return;
+    }
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': from.toString(),
+    });
+    final c = reply.c('command', {
+      'xmlns': nsCommands,
+      'node': node!,
+      'status': 'completed',
+      if (cmd.attrs['sessionid'] != null) 'sessionid': cmd.attrs['sessionid']!,
+    });
+    if (payload != null) c.appendChild(payload);
+    _deliverToJid(from, reply);
+  }
+
+  void _replyMucDiscoInfo(JID requester, Element iq, JID target) {
+    final id = iq.attrs['id'] ?? '';
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': target.toString(),
+      'to': requester.toString(),
+    });
+    final q = reply.c('query', {'xmlns': nsDiscoInfo});
+    if (target.local.isEmpty) {
+      // MUC host: advertise the MUC component.
+      q.c('identity', {
+        'category': 'conference',
+        'type': 'text',
+        'name': 'Chatrooms',
+      });
+      q.c('feature', {'var': nsMuc});
+      q.c('feature', {'var': nsDiscoInfo});
+      q.c('feature', {'var': nsDiscoItems});
+    } else {
+      // Specific room.
+      q.c('identity', {
+        'category': 'conference',
+        'type': 'text',
+        'name': target.local,
+      });
+      q.c('feature', {'var': nsMuc});
+      q.c('feature', {'var': nsHats});
+    }
+    _deliverToJid(requester, reply);
+  }
+
+  void _replyMucDiscoItems(JID requester, Element iq, JID target) {
+    final id = iq.attrs['id'] ?? '';
+    final muc = mucService!;
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': target.toString(),
+      'to': requester.toString(),
+    });
+    final q = reply.c('query', {'xmlns': nsDiscoItems});
+    if (target.local.isEmpty) {
+      // List rooms.
+      for (final r in muc.roomJids) {
+        q.c('item', {'jid': r});
+      }
+    } else {
+      // List occupants of one room as `<item jid='room/nick'/>`.
+      for (final occ in muc.occupantsOf(target.bare().toString())) {
+        q.c('item', {'jid': '${target.bare()}/$occ'});
+      }
+    }
+    _deliverToJid(requester, reply);
+  }
+
+  // -- private XML storage (XEP-0049) -------------------------------------
+
+  void _replyPrivateGet(JID owner, String id, Element query) {
+    final ownerBare = owner.bare().toString();
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': ownerBare,
+      'to': owner.toString(),
+    });
+    final outQ = reply.c('query', {'xmlns': nsPrivate});
+    for (final probe in query.children.whereType<Element>()) {
+      final xmlns = probe.attrs['xmlns'] ?? '';
+      final stored = privateXmlStore.get(ownerBare, probe.name, xmlns);
+      if (stored != null) {
+        outQ.appendChild(_cloneElement(stored));
+      } else {
+        // Echo back an empty placeholder so clients know the slot exists.
+        outQ.appendChild(Element(probe.name, {'xmlns': xmlns}));
+      }
+    }
+    _deliverToJid(owner, reply);
+  }
+
+  void _applyPrivateSet(JID owner, String id, Element query) {
+    final ownerBare = owner.bare().toString();
+    for (final item in query.children.whereType<Element>()) {
+      privateXmlStore.put(ownerBare, _cloneElement(item));
+    }
+    _replyEmptyResult(owner, id);
+  }
+
+  // -- MAM (XEP-0313 v2, minimal: no RSM, optional 'with' filter) ---------
+
+  void _runMamQuery(JID requester, String id, Element query) {
+    final ownerBare = requester.bare().toString();
+    final queryId = query.attrs['queryid'];
+    String? withBare;
+    final x = query.getChild('x');
+    if (x != null) {
+      for (final f in x.getChildren('field')) {
+        if (f.attrs['var'] == 'with') {
+          final v = f.getChildText('value');
+          if (v != null && v.isNotEmpty) {
+            withBare = parseJid(v).bare().toString();
+          }
+        }
+      }
+    }
+    final all = archive.query(ownerBare: ownerBare, withBare: withBare);
+    final total = all.length;
+
+    // RSM (XEP-0059).
+    final rsm = query.getChild('set', nsRsm);
+    int? max;
+    String? after;
+    Element? beforeEl;
+    int? indexStart;
+    if (rsm != null) {
+      final m = rsm.getChildText('max');
+      if (m != null) max = int.tryParse(m);
+      after = rsm.getChildText('after');
+      beforeEl = rsm.getChild('before');
+      final idx = rsm.getChildText('index');
+      if (idx != null) indexStart = int.tryParse(idx);
+    }
+
+    int start;
+    if (after != null && after.isNotEmpty) {
+      final idx = all.indexWhere((e) => e.id == after);
+      start = idx < 0 ? total : idx + 1;
+    } else if (beforeEl != null) {
+      final bid = beforeEl.text;
+      if (bid.isEmpty) {
+        // empty <before/> = last page
+        start = max == null ? 0 : (total - max).clamp(0, total);
+      } else {
+        final idx = all.indexWhere((e) => e.id == bid);
+        final end = idx < 0 ? total : idx;
+        start = max == null ? 0 : (end - max).clamp(0, end);
+      }
+    } else if (indexStart != null) {
+      start = indexStart.clamp(0, total);
+    } else {
+      start = 0;
+    }
+    final end = max == null ? total : (start + max).clamp(0, total);
+    final page = all.sublist(start, end);
+
+    for (final entry in page) {
+      final m = Element('message', {
+        'from': domain,
+        'to': requester.toString(),
+      });
+      final result = m.c('result', {'xmlns': nsMam, 'id': entry.id});
+      if (queryId != null) result.attrs['queryid'] = queryId;
+      final fwd = result.c('forwarded', {'xmlns': nsForward});
+      fwd.c('delay', {
+        'xmlns': nsOfflineDelay,
+        'stamp': entry.timestamp.toIso8601String(),
+      });
+      final inner = _cloneElement(entry.stanza);
+      inner.attrs['xmlns'] = 'jabber:client';
+      fwd.appendChild(inner);
+      _deliverToJid(requester, m);
+    }
+    final fin = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': requester.toString(),
+    });
+    final complete = end >= total;
+    final fEl = fin.c('fin', {
+      'xmlns': nsMam,
+      'complete': complete ? 'true' : 'false',
+    });
+    if (queryId != null) fEl.attrs['queryid'] = queryId;
+    final setEl = fEl.c('set', {'xmlns': nsRsm});
+    if (page.isNotEmpty) {
+      setEl.c('first', {'index': '$start'}).t(page.first.id);
+      setEl.c('last').t(page.last.id);
+    }
+    setEl.c('count').t('$total');
+    _deliverToJid(requester, fin);
+  }
+
+  // -- XEP-0202 entity time -----------------------------------------------
+
+  void _replyEntityTime(JID to, String id) {
+    final now = DateTime.now();
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final t = iq.c('time', {'xmlns': nsEntityTime});
+    t.c('tzo').t(_formatTzo(now.timeZoneOffset));
+    t.c('utc').t(_formatUtc(now.toUtc()));
+    _deliverToJid(to, iq);
+  }
+
+  static String _formatTzo(Duration off) {
+    final sign = off.isNegative ? '-' : '+';
+    final mins = off.inMinutes.abs();
+    final h = (mins ~/ 60).toString().padLeft(2, '0');
+    final m = (mins % 60).toString().padLeft(2, '0');
+    return '$sign$h:$m';
+  }
+
+  static String _formatUtc(DateTime utc) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${utc.year.toString().padLeft(4, '0')}-${two(utc.month)}-'
+        '${two(utc.day)}T${two(utc.hour)}:${two(utc.minute)}:'
+        '${two(utc.second)}Z';
+  }
+
+  // -- XEP-0092 software version ------------------------------------------
+
+  void _replySoftwareVersion(JID to, String id) {
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final q = iq.c('query', {'xmlns': nsVersion});
+    q.c('name').t(_softwareName);
+    q.c('version').t(_softwareVersion);
+    q.c('os').t(_softwareOs);
+    _deliverToJid(to, iq);
+  }
+
+  // -- XEP-0191 blocking command ------------------------------------------
+
+  void _replyBlocklist(JID to, String id) {
+    final ownerBare = to.bare().toString();
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': to.toString(),
+    });
+    final bl = iq.c('blocklist', {'xmlns': nsBlocking});
+    for (final j in blockStore.list(ownerBare)) {
+      bl.c('item', {'jid': j});
+    }
+    _deliverToJid(to, iq);
+  }
+
+  void _applyBlock(JID owner, String id, Element block) {
+    final items = block
+        .getChildren('item')
+        .map((e) => e.attrs['jid'])
+        .whereType<String>()
+        .where((s) => s.isNotEmpty)
+        .map((s) => parseJid(s).bare().toString())
+        .toList();
+    if (items.isEmpty) {
+      _replyIqError(owner, id, 'bad-request', 'modify');
+      return;
+    }
+    final ownerBare = owner.bare().toString();
+    blockStore.block(ownerBare, items);
+    _replyEmptyResult(owner, id);
+    _pushBlock(ownerBare, items, kind: 'block');
+  }
+
+  void _applyUnblock(JID owner, String id, Element unblock) {
+    final items = unblock
+        .getChildren('item')
+        .map((e) => e.attrs['jid'])
+        .whereType<String>()
+        .where((s) => s.isNotEmpty)
+        .map((s) => parseJid(s).bare().toString())
+        .toList();
+    final ownerBare = owner.bare().toString();
+    final removed = blockStore.unblock(ownerBare, items);
+    _replyEmptyResult(owner, id);
+    // Per XEP-0191, when unblock has no items, push an empty <unblock/>
+    // ("unblocked all"). Otherwise push the removed JIDs.
+    if (items.isEmpty) {
+      _pushBlock(ownerBare, const <String>[], kind: 'unblock');
+    } else if (removed.isNotEmpty) {
+      _pushBlock(ownerBare, removed.toList(), kind: 'unblock');
+    }
+  }
+
+  void _pushBlock(String ownerBare, List<String> jids, {required String kind}) {
+    final sessions = _sessions[ownerBare];
+    if (sessions == null) return;
+    for (final s in sessions) {
+      final full = s.boundJid;
+      if (full == null) continue;
+      final iq = Element('iq', {
+        'type': 'set',
+        'id': 'block-${DateTime.now().microsecondsSinceEpoch}',
+        'to': full.toString(),
+      });
+      final el = iq.c(kind, {'xmlns': nsBlocking});
+      for (final j in jids) {
+        el.c('item', {'jid': j});
+      }
+      unawaited(s.deliver(iq));
+    }
+  }
+
+  void _bounceBlocked(JID sender, Element stanza) {
+    final id = stanza.attrs['id'] ?? '';
+    final to = stanza.attrs['to'] ?? domain;
+    final err = Element(stanza.name, {
+      'type': 'error',
+      'id': id,
+      'from': to,
+      'to': sender.toString(),
+    });
+    final e = err.c('error', {'type': 'cancel'});
+    e.c('not-acceptable', {'xmlns': nsStanzas});
+    e.c('blocked', {'xmlns': nsBlockingErrors});
+    _deliverToJid(sender, err);
+  }
+
+  void _bounceServiceUnavailable(JID sender, Element stanza) {
+    final id = stanza.attrs['id'] ?? '';
+    final to = stanza.attrs['to'] ?? domain;
+    final err = Element(stanza.name, {
+      'type': 'error',
+      'id': id,
+      'from': to,
+      'to': sender.toString(),
+    });
+    final e = err.c('error', {'type': 'cancel'});
+    e.c('service-unavailable', {'xmlns': nsStanzas});
+    _deliverToJid(sender, err);
+  }
+
+  void _bounceRemoteUnreachable(Element stanza, JID sender) {
+    if (stanza.name == 'presence') {
+      events.emit('drop', stanza);
+      return;
+    }
+    final id = stanza.attrs['id'] ?? '';
+    final to = stanza.attrs['to'] ?? '';
+    final err = Element(stanza.name, {
+      'type': 'error',
+      'id': id,
+      'from': to,
+      'to': sender.toString(),
+    });
+    final e = err.c('error', {'type': 'cancel'});
+    e.c('remote-server-not-found', {'xmlns': nsStanzas});
+    _deliverToJid(sender, err);
+  }
+
+  // -- XEP-0359 unique and stable stanza ids ------------------------------
+
+  String _nextStanzaId() =>
+      'sid-${++_sidCounter}-${DateTime.now().microsecondsSinceEpoch}';
+
+  void _stampStanzaId(Element msg) {
+    for (final c in msg.childElements) {
+      if (c.name == 'stanza-id' &&
+          c.getNS() == nsSid &&
+          c.attrs['by'] == domain) {
+        return;
+      }
+    }
+    msg.c('stanza-id', {'xmlns': nsSid, 'by': domain, 'id': _nextStanzaId()});
+  }
+
+  // -- XEP-0280 message carbons -------------------------------------------
+
+  void _setCarbons(JID from, String id, bool enable) {
+    final s = _sessionByFullJid(from);
+    if (s == null) {
+      _replyIqError(from, id, 'item-not-found', 'cancel');
+      return;
+    }
+    s.carbonsEnabled = enable;
+    _replyEmptyResult(from, id);
+  }
+
+  /// Decide whether [msg] is eligible for carbon forking and, if so,
+  /// fork sent/received copies to other carbon-enabled resources.
+  ///
+  /// [deliveredResource] is the resource we sent the original to
+  /// (non-null only when the message was addressed to a full JID);
+  /// it is skipped from "received" forks so we don't duplicate.
+  /// When [recipientBroadcast] is true, the message was already delivered
+  /// to every recipient resource via bare-JID broadcast, so "received"
+  /// forks are skipped entirely.
+  void _forkCarbons(
+    Element msg, {
+    required JID sender,
+    required String recipientBare,
+    String? deliveredResource,
+    bool recipientBroadcast = false,
+  }) {
+    if (msg.name != 'message') return;
+    final mtype = msg.attrs['type'];
+    if (mtype != null && mtype != 'chat' && mtype != 'normal') return;
+    if (msg.getChildText('body') == null) return;
+    // Already a carbon (avoid loops).
+    if (msg.getChild('received', nsCarbons2) != null ||
+        msg.getChild('sent', nsCarbons2) != null) {
+      return;
+    }
+    // Sender opted out for this stanza.
+    if (msg.getChild('private', nsCarbons2) != null) return;
+    if (msg.getChild('no-copy', nsCarbonsRules) != null) return;
+
+    // Sent carbons: deliver to sender's other carbon-enabled resources.
+    final senderBare = sender.bare().toString();
+    final senderSessions = _sessions[senderBare];
+    if (senderSessions != null) {
+      for (final s in senderSessions) {
+        final b = s.boundJid;
+        if (b == null || b.resource == sender.resource) continue;
+        if (!s.carbonsEnabled) continue;
+        unawaited(s.deliver(_wrapCarbon(msg, owner: b, kind: 'sent')));
+      }
+    }
+
+    // Received carbons: deliver to recipient's other carbon-enabled
+    // resources. Skip the resource that already received the original.
+    if (recipientBroadcast) return;
+    final recipSessions = _sessions[recipientBare];
+    if (recipSessions != null) {
+      for (final s in recipSessions) {
+        final b = s.boundJid;
+        if (b == null) continue;
+        if (deliveredResource != null && b.resource == deliveredResource) {
+          continue;
+        }
+        if (!s.carbonsEnabled) continue;
+        unawaited(s.deliver(_wrapCarbon(msg, owner: b, kind: 'received')));
+      }
+    }
+  }
+
+  Element _wrapCarbon(
+    Element original, {
+    required JID owner,
+    required String kind,
+  }) {
+    final wrap = Element('message', {
+      'from': owner.bare().toString(),
+      'to': owner.toString(),
+      'type': 'chat',
+    });
+    final inner = wrap.c(kind, {'xmlns': nsCarbons2});
+    final fwd = inner.c('forwarded', {'xmlns': nsForward});
+    final copy = _cloneElement(original);
+    copy.attrs['xmlns'] = 'jabber:client';
+    fwd.appendChild(copy);
+    return wrap;
+  }
+
+  void _archiveMessage(Element msg, String fromBare, String toBare) {
+    if (msg.getChildText('body') == null) return; // skip empty receipts etc.
+    archive.archive(fromBare: fromBare, toBare: toBare, stanza: msg);
+  }
+
+  // -- presence ------------------------------------------------------------
+
+  void _handleSelfPresence(Element presence, JID from) {
+    final type = presence.attrs['type'];
+    final isAvailable = type == null;
+    final isUnavailable = type == 'unavailable';
+    final wasAvailable = _lastPresence.containsKey(from.toString());
+    if (isAvailable) {
+      _stampVCardPhoto(presence, from.bare().toString());
+      _lastPresence[from.toString()] = presence;
+    } else if (isUnavailable) {
+      _lastPresence.remove(from.toString());
+    }
+
+    final bareKey = from.bare().toString();
+
+    // (1) Broadcast to user's other bound resources.
+    final own = _sessions[bareKey];
+    if (own != null) {
+      for (final s in own) {
+        if (s.boundJid == from) continue;
+        unawaited(s.deliver(presence));
+      }
+    }
+
+    if (!isAvailable && !isUnavailable) return;
+
+    // (2) Broadcast to roster contacts subscribed to us (from/both).
+    for (final it in rosterStore.get(bareKey)) {
+      if (it.subscription == Subscription.from ||
+          it.subscription == Subscription.both) {
+        _deliverToJid(it.jid, presence);
+      }
+    }
+
+    // (3) On the first available presence of this resource, deliver any
+    // cached presence from contacts we're subscribed to (to/both). This
+    // is the local equivalent of a presence probe.
+    if (isAvailable && !wasAvailable) {
+      // (3a) Flush offline messages queued for our bare JID.
+      final queued = offlineStore.drain(bareKey);
+      if (queued.isNotEmpty) {
+        final s = _sessionByFullJid(from);
+        if (s != null) {
+          for (final m in queued) {
+            m.attrs['to'] = from.toString();
+            unawaited(s.deliver(m));
+          }
+        }
+      }
+      for (final it in rosterStore.get(bareKey)) {
+        if (it.subscription != Subscription.to &&
+            it.subscription != Subscription.both) {
+          continue;
+        }
+        final contactSessions = _sessions[it.jid.toString()];
+        if (contactSessions == null) continue;
+        for (final cs in contactSessions) {
+          final cJid = cs.boundJid;
+          if (cJid == null) continue;
+          final last = _lastPresence[cJid.toString()];
+          if (last == null) continue;
+          final p = _clonePresence(last, fromJid: cJid, toJid: from);
+          _deliverToJid(from, p);
+        }
+      }
+    }
+  }
+
+  void _handlePresenceSubscription(Element pres, JID sender, String type) {
+    final toAttr = pres.attrs['to'];
+    if (toAttr == null || toAttr.isEmpty) return;
+    final contactBare = parseJid(toAttr).bare();
+    final senderBare = sender.bare();
+    if (contactBare.toString() == senderBare.toString()) {
+      return; // ignore self-subscription
+    }
+
+    // Server stamps both addresses to bare JIDs (RFC 6121 §3.1.3).
+    pres.attrs['from'] = senderBare.toString();
+    pres.attrs['to'] = contactBare.toString();
+
+    final sBare = senderBare.toString();
+    final cBare = contactBare.toString();
+
+    switch (type) {
+      case 'subscribe':
+        // Just route to contact. Subscription state change happens when
+        // the contact replies with 'subscribed'.
+        _deliverToJid(contactBare, pres);
+      case 'subscribed':
+        // Sender (contact-side B) approves; update both rosters and route.
+        _bumpSubscription(
+          ownerBare: sBare,
+          contactJid: contactBare,
+          map: _applySubscribed,
+          createIfMissing: true,
+        );
+        _bumpSubscription(
+          ownerBare: cBare,
+          contactJid: senderBare,
+          map: _applySubscribedRemote,
+          createIfMissing: true,
+        );
+        _deliverToJid(contactBare, pres);
+        // Send sender's (B's) current presence to recipient's (A's) sessions.
+        _broadcastLastPresenceFrom(senderBare, toBare: contactBare);
+      case 'unsubscribe':
+        // Sender (A) cancels their subscription to contact (B).
+        _bumpSubscription(
+          ownerBare: sBare,
+          contactJid: contactBare,
+          map: _applyUnsubscribe,
+          createIfMissing: false,
+        );
+        _bumpSubscription(
+          ownerBare: cBare,
+          contactJid: senderBare,
+          map: _applyUnsubscribeRemote,
+          createIfMissing: false,
+        );
+        _deliverToJid(contactBare, pres);
+      case 'unsubscribed':
+        // Sender (B) revokes contact's (A's) subscription to them.
+        _bumpSubscription(
+          ownerBare: sBare,
+          contactJid: contactBare,
+          map: _applyUnsubscribed,
+          createIfMissing: false,
+        );
+        _bumpSubscription(
+          ownerBare: cBare,
+          contactJid: senderBare,
+          map: _applyUnsubscribedRemote,
+          createIfMissing: false,
+        );
+        _deliverToJid(contactBare, pres);
+    }
+  }
+
+  void _bumpSubscription({
+    required String ownerBare,
+    required JID contactJid,
+    required Subscription Function(Subscription) map,
+    required bool createIfMissing,
+  }) {
+    final cBare = contactJid.toString();
+    final existing = rosterStore.getItem(ownerBare, cBare);
+    if (existing == null) {
+      if (!createIfMissing) return;
+      final newSub = map(Subscription.none);
+      if (newSub == Subscription.none) return;
+      final ri = RosterItem(jid: contactJid, subscription: newSub);
+      rosterStore.put(ownerBare, ri);
+      _pushRosterItem(ownerBare, ri);
+      return;
+    }
+    final newSub = map(existing.subscription);
+    if (newSub == existing.subscription) return;
+    existing.subscription = newSub;
+    rosterStore.put(ownerBare, existing);
+    _pushRosterItem(ownerBare, existing);
+  }
+
+  void _broadcastLastPresenceFrom(JID ofBare, {required JID toBare}) {
+    final ofSessions = _sessions[ofBare.toString()];
+    if (ofSessions == null) return;
+    final toSessions = _sessions[toBare.toString()];
+    if (toSessions == null) return;
+    for (final ofS in ofSessions) {
+      final ofJid = ofS.boundJid;
+      if (ofJid == null) continue;
+      final last = _lastPresence[ofJid.toString()];
+      if (last == null) continue;
+      for (final rS in toSessions) {
+        final rJid = rS.boundJid;
+        if (rJid == null) continue;
+        final p = _clonePresence(last, fromJid: ofJid, toJid: rJid);
+        unawaited(rS.deliver(p));
+      }
+    }
+  }
+
+  static Subscription _applySubscribed(Subscription s) => switch (s) {
+    Subscription.none => Subscription.from,
+    Subscription.to => Subscription.both,
+    _ => s,
+  };
+
+  static Subscription _applySubscribedRemote(Subscription s) => switch (s) {
+    Subscription.none => Subscription.to,
+    Subscription.from => Subscription.both,
+    _ => s,
+  };
+
+  static Subscription _applyUnsubscribed(Subscription s) => switch (s) {
+    Subscription.from => Subscription.none,
+    Subscription.both => Subscription.to,
+    _ => s,
+  };
+
+  static Subscription _applyUnsubscribedRemote(Subscription s) => switch (s) {
+    Subscription.to => Subscription.none,
+    Subscription.both => Subscription.from,
+    _ => s,
+  };
+
+  static Subscription _applyUnsubscribe(Subscription s) => switch (s) {
+    Subscription.to => Subscription.none,
+    Subscription.both => Subscription.from,
+    _ => s,
+  };
+
+  static Subscription _applyUnsubscribeRemote(Subscription s) => switch (s) {
+    Subscription.from => Subscription.none,
+    Subscription.both => Subscription.to,
+    _ => s,
+  };
+
+  Element _clonePresence(
+    Element src, {
+    required JID fromJid,
+    required JID toJid,
+  }) {
+    final p = Element('presence', Map.of(src.attrs));
+    p.attrs['from'] = fromJid.toString();
+    p.attrs['to'] = toJid.toString();
+    for (final c in src.children) {
+      if (c is Element) {
+        p.appendChild(_cloneElement(c));
+      } else if (c is String) {
+        p.t(c);
+      }
+    }
+    return p;
+  }
+
+  Element _cloneElement(Element src) {
+    final el = Element(src.name, Map.of(src.attrs));
+    for (final c in src.children) {
+      if (c is Element) {
+        el.appendChild(_cloneElement(c));
+      } else if (c is String) {
+        el.t(c);
+      }
+    }
+    return el;
+  }
+
+  // -- helpers -------------------------------------------------------------
+
+  void _deliverToJid(JID jid, Element stanza) {
+    final list = _sessions[jid.bare().toString()];
+    if (list == null) return;
+    if (jid.resource.isNotEmpty) {
+      for (final s in list) {
+        if (s.boundJid?.resource == jid.resource) {
+          unawaited(s.deliver(stanza));
+          return;
+        }
+      }
+      return;
+    }
+    for (final s in list) {
+      unawaited(s.deliver(stanza));
+    }
+  }
+
+  ServerStream? _sessionByFullJid(JID full) {
+    final list = _sessions[full.bare().toString()];
+    if (list == null) return null;
+    for (final s in list) {
+      if (s.boundJid?.resource == full.resource) return s;
+    }
+    return null;
+  }
+
+  Future<void> close() async {
+    final ss = _ss;
+    _ss = null;
+    if (ss != null) await ss.close();
+    final all = _sessions.values.expand((l) => l).toList();
+    _sessions.clear();
+    _lastPresence.clear();
+    for (final s in all) {
+      await s.close();
+    }
+  }
+}
