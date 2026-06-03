@@ -11,6 +11,7 @@ import 'dialback_key.dart';
 const String _nsServer = 'jabber:server';
 const String _nsStreams = 'http://etherx.jabber.org/streams';
 const String _nsDb = 'jabber:server:dialback';
+const String _nsStanzas = 'urn:ietf:params:xml:ns:xmpp-stanzas';
 
 /// A peer the local server knows how to dial out to. In real deployments
 /// the host/port come from DNS SRV lookups; this MVP keeps a static map.
@@ -21,15 +22,24 @@ class S2SPeer {
   final int port;
 }
 
-/// Minimal s2s federation manager: spawns a listener for inbound peers,
-/// dials out for stanzas addressed to remote domains, and authenticates
-/// every connection with single-connection XEP-0220 dialback against a
-/// shared `secret`.
+/// XEP-0220 Server Dialback federation manager.
 ///
-/// Single-connection means we skip the spec's separate `<db:verify/>`
-/// roundtrip on an authoritative-DNS-resolved second socket: both sides
-/// already share the secret, so the receiver can validate `<db:result/>`
-/// locally. Adequate for in-process tests and trusted private fleets.
+/// **Two-connection dialback** (XEP-0220 §2):
+///
+///   1. Originating Server (OS) opens stream to Receiving Server (RS),
+///      sends `<db:result from=OS to=RS>KEY</db:result>` where
+///      `KEY = HMAC-SHA-256(SHA-256(OS.secret), "RS OS RS_STREAM_ID")`.
+///   2. RS opens a SEPARATE "Authoritative" (verify) connection to OS,
+///      sends `<db:verify from=RS to=OS id=RS_STREAM_ID>KEY</db:verify>`.
+///   3. OS recomputes the key from its own secret and replies
+///      `<db:verify type='valid'/>` (or `invalid`) on the verify socket.
+///   4. RS then replies `<db:result type='valid'/>` (or `invalid`) on
+///      the ORIGINAL connection. OS is now authenticated for its domain.
+///
+/// Each [S2SManager] holds ITS OWN secret. The secret never leaves the
+/// host. Peers do not need to share a secret — they share knowledge of
+/// each other's [S2SPeer] host/port so the verify-out connection can be
+/// dialed (real deployments use DNS SRV).
 class S2SManager {
   S2SManager({
     required this.server,
@@ -48,7 +58,9 @@ class S2SManager {
   ServerSocket? _listener;
 
   /// Register a known peer endpoint. Required before any local user
-  /// sends a stanza to a JID at that peer's domain.
+  /// sends a stanza to a JID at that peer's domain, and before any
+  /// inbound dialback from that peer can be verified (we need to know
+  /// the peer's authoritative host:port to open the verify socket).
   void registerPeer(S2SPeer peer) {
     _peers[peer.domain] = peer;
   }
@@ -117,9 +129,7 @@ class S2SManager {
       'to': sender.toString(),
     });
     final e = err.c('error', {'type': 'cancel'});
-    e.c('remote-server-not-found', {
-      'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas',
-    });
+    e.c('remote-server-not-found', {'xmlns': _nsStanzas});
     try {
       server.routeRemoteInbound(err, parseJid(to));
     } catch (_) {
@@ -133,6 +143,7 @@ class S2SManager {
     final inc = _Incoming(
       localDomain: domain,
       secret: secret,
+      peers: _peers,
       socket: socket,
       onStanza: server.routeRemoteInbound,
     );
@@ -142,6 +153,8 @@ class S2SManager {
   }
 }
 
+/// Outbound originating-server connection. Sends `<db:result>KEY</db:result>`
+/// to the peer; queues stanzas until the peer replies `type='valid'`.
 class _Outgoing {
   _Outgoing({
     required this.localDomain,
@@ -156,7 +169,7 @@ class _Outgoing {
   final String secret;
 
   Socket? _socket;
-  Parser _parser = Parser();
+  final Parser _parser = Parser();
   String? _streamId;
   bool _authenticated = false;
   final List<Element> _queue = [];
@@ -194,7 +207,12 @@ class _Outgoing {
 
   void _onStart(Element root) {
     _streamId = root.attrs['id'];
-    final key = dialbackKey(secret, localDomain, remoteDomain, _streamId ?? '');
+    final key = dialbackKey(
+      secret,
+      receiving: remoteDomain,
+      originating: localDomain,
+      streamId: _streamId ?? '',
+    );
     final dbResult =
         '<db:result xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain">'
         '$key</db:result>';
@@ -213,8 +231,9 @@ class _Outgoing {
         _markDone();
       }
     }
-    // We ignore peer→us stanzas on the outbound socket per XEP-0220
-    // (incoming traffic is on the peer's own outbound connection to us).
+    // The peer may send its own `<db:verify>` over a separate inbound
+    // connection (handled by `_Incoming`). Anything else on this
+    // OS→RS connection before auth is ignored.
   }
 
   void send(Element stanza) {
@@ -233,7 +252,9 @@ class _Outgoing {
     try {
       _socket?.add(utf8.encode('</stream:stream>'));
     } catch (_) {}
-    await _socket?.close();
+    try {
+      await _socket?.close();
+    } catch (_) {}
     _markDone();
   }
 
@@ -242,16 +263,29 @@ class _Outgoing {
   }
 }
 
+/// Inbound receiving-server connection. Reads the peer's stream header
+/// and dispatches on whichever dialback element arrives first:
+///
+/// * `<db:result>` → the peer wants us to authenticate them. We open a
+///   verify socket to the peer's authoritative host (via `_peers`),
+///   relay the key, and only on `type='valid'` reply `<db:result valid/>`
+///   on this socket and start routing stanzas from this peer.
+/// * `<db:verify>` → the peer is verifying a key WE generated on some
+///   OS→peer connection. We recompute from our own secret and respond
+///   `<db:verify valid/>`/`invalid/>`, then close: per XEP-0220 the
+///   verify connection is single-purpose.
 class _Incoming {
   _Incoming({
     required this.localDomain,
     required this.secret,
+    required this.peers,
     required this.socket,
     required this.onStanza,
   });
 
   final String localDomain;
   final String secret;
+  final Map<String, S2SPeer> peers;
   final Socket socket;
   final void Function(Element stanza, JID from) onStanza;
 
@@ -288,29 +322,15 @@ class _Incoming {
   }
 
   void _onElement(Element el) {
-    if (el.localName == 'result' && el.getNS() == _nsDb) {
-      final from = el.attrs['from'];
-      final to = el.attrs['to'];
-      final key = el.text;
-      if (from == null || to == null || key.isEmpty) {
-        _reject();
+    if (el.getNS() == _nsDb) {
+      if (el.localName == 'verify') {
+        _handleVerifyRequest(el);
         return;
       }
-      final expected = dialbackKey(secret, from, to, _streamId);
-      if (key == expected) {
-        _authenticatedAs = from;
-        socket.add(utf8.encode(
-          '<db:result xmlns:db="$_nsDb" from="$to" to="$from" '
-          'type="valid"/>',
-        ));
-      } else {
-        socket.add(utf8.encode(
-          '<db:result xmlns:db="$_nsDb" from="$to" to="$from" '
-          'type="invalid"/>',
-        ));
-        _reject();
+      if (el.localName == 'result') {
+        _handleResult(el);
+        return;
       }
-      return;
     }
 
     final authedDomain = _authenticatedAs;
@@ -324,25 +344,166 @@ class _Incoming {
     onStanza(el, fromJid);
   }
 
-  void _reject() {
+  /// Inbound `<db:verify from=peer to=us id=PEER_STREAM_ID>KEY</db:verify>`.
+  /// The peer is asking us to confirm a key WE issued. Recompute with
+  /// our own secret; respond inline; close (verify connection is
+  /// single-purpose per XEP-0220 §2.4).
+  void _handleVerifyRequest(Element el) {
+    final from = el.attrs['from'];
+    final to = el.attrs['to'];
+    final id = el.attrs['id'];
+    final got = el.text;
+    if (from == null || to == null || id == null || got.isEmpty) {
+      _reject();
+      return;
+    }
+    // The key was originally sent on a connection FROM us TO `from`:
+    // `<db:result from=us to=from>KEY</db:result>`. Per XEP-0185 the
+    // HMAC string is "${receiving} ${originating} ${stream_id}", i.e.
+    // "from to id" with the args of THIS verify request.
+    final expected = dialbackKey(
+      secret,
+      receiving: from,
+      originating: to,
+      streamId: id,
+    );
+    final type = (got == expected) ? 'valid' : 'invalid';
+    socket.add(utf8.encode(
+      '<db:verify xmlns:db="$_nsDb" from="$to" to="$from" id="$id" '
+      'type="$type"/>',
+    ));
+    _close();
+  }
+
+  /// Inbound `<db:result from=peer to=us>KEY</db:result>`. Open a
+  /// separate verify socket to the peer's authoritative host, relay the
+  /// key, await `<db:verify valid/>` and then reply on THIS socket.
+  void _handleResult(Element el) {
+    final from = el.attrs['from'];
+    final to = el.attrs['to'];
+    final key = el.text;
+    if (from == null || to == null || key.isEmpty) {
+      _reject();
+      return;
+    }
+    final peer = peers[from];
+    if (peer == null) {
+      // No authoritative endpoint to verify against — refuse.
+      socket.add(utf8.encode(
+        '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="invalid"/>',
+      ));
+      _close();
+      return;
+    }
+
     () async {
+      bool valid;
       try {
-        socket.add(utf8.encode('</stream:stream>'));
-      } catch (_) {}
-      await socket.close();
-      _markDone();
+        valid = await _verifyOut(
+          peer: peer,
+          localDomain: to,
+          remoteDomain: from,
+          streamId: _streamId,
+          key: key,
+        ).timeout(const Duration(seconds: 5), onTimeout: () => false);
+      } catch (_) {
+        valid = false;
+      }
+      if (valid) {
+        _authenticatedAs = from;
+        socket.add(utf8.encode(
+          '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="valid"/>',
+        ));
+      } else {
+        socket.add(utf8.encode(
+          '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="invalid"/>',
+        ));
+        _close();
+      }
     }();
   }
 
-  Future<void> close() async {
+  void _reject() {
+    () async {
+      await _close();
+    }();
+  }
+
+  Future<void> _close() async {
     try {
       socket.add(utf8.encode('</stream:stream>'));
     } catch (_) {}
-    await socket.close();
+    try {
+      await socket.close();
+    } catch (_) {}
     _markDone();
   }
+
+  Future<void> close() => _close();
 
   void _markDone() {
     if (!_done.isCompleted) _done.complete();
   }
+}
+
+/// One-shot verify-out: open a fresh socket to [peer], stream-up, send
+/// `<db:verify ...>KEY</db:verify>`, wait for the peer's
+/// `<db:verify type=valid|invalid/>` reply, close. Resolves `true` iff
+/// the peer reports `type='valid'`.
+Future<bool> _verifyOut({
+  required S2SPeer peer,
+  required String localDomain,
+  required String remoteDomain,
+  required String streamId,
+  required String key,
+}) async {
+  final completer = Completer<bool>();
+  Socket? sock;
+  try {
+    sock = await Socket.connect(peer.host, peer.port);
+  } catch (_) {
+    return false;
+  }
+  final parser = Parser();
+  parser.onError = (_) {};
+  parser.onStart = (root) {
+    final req =
+        '<db:verify xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
+        'id="$streamId">$key</db:verify>';
+    sock!.add(utf8.encode(req));
+  };
+  parser.onElement = (el) {
+    if (el.localName == 'verify' && el.getNS() == _nsDb) {
+      if (!completer.isCompleted) {
+        completer.complete(el.attrs['type'] == 'valid');
+      }
+    }
+  };
+  sock.listen(
+    (b) {
+      try {
+        parser.write(utf8.decode(b));
+      } catch (_) {}
+    },
+    onDone: () {
+      if (!completer.isCompleted) completer.complete(false);
+    },
+    onError: (_) {
+      if (!completer.isCompleted) completer.complete(false);
+    },
+    cancelOnError: false,
+  );
+  final hdr = '<?xml version="1.0"?><stream:stream '
+      'xmlns="$_nsServer" xmlns:stream="$_nsStreams" '
+      'xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
+      'version="1.0">';
+  sock.add(utf8.encode(hdr));
+  final ok = await completer.future;
+  try {
+    sock.add(utf8.encode('</stream:stream>'));
+  } catch (_) {}
+  try {
+    await sock.close();
+  } catch (_) {}
+  return ok;
 }
