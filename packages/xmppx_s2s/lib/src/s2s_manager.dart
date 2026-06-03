@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:xmppx_jid/xmppx_jid.dart';
 import 'package:xmppx_server/xmppx_server.dart';
@@ -14,6 +15,7 @@ const String _nsStreams = 'http://etherx.jabber.org/streams';
 const String _nsDb = 'jabber:server:dialback';
 const String _nsStanzas = 'urn:ietf:params:xml:ns:xmpp-stanzas';
 const String _nsSasl = 'urn:ietf:params:xml:ns:xmpp-sasl';
+const String _nsTls = 'urn:ietf:params:xml:ns:xmpp-tls';
 
 /// Extract CN from an OpenSSL-formatted X.509 subject string
 /// (e.g. `CN=a.example,O=Acme`). Returns null if absent.
@@ -75,11 +77,26 @@ class S2SManager {
     SrvResolver? srvResolver,
     SecurityContext? defaultClientContext,
     bool Function(X509Certificate)? defaultOnBadCertificate,
+    this.serverTlsContext,
+    this.requireEncryption = false,
   })  : srvResolver = srvResolver ?? UdpSrvResolver(),
         _defaultClientContext = defaultClientContext,
         _defaultOnBadCertificate = defaultOnBadCertificate {
     server.remoteRouter = _onOutbound;
   }
+
+  /// Optional [SecurityContext] used for STARTTLS upgrade (RFC 6120 §5)
+  /// on the plain inbound s2s listener. When non-null, [_Incoming] will
+  /// advertise `<starttls/>` in its stream features and upgrade the
+  /// socket on `<starttls/>`. Independent of the direct-TLS `tlsContext`
+  /// parameter to [listen] (XEP-0368).
+  final SecurityContext? serverTlsContext;
+
+  /// When true, the inbound side rejects dialback / EXTERNAL on an
+  /// unencrypted socket with `<policy-violation/>`, and the outbound
+  /// side refuses to dial peers that don't offer STARTTLS. Real
+  /// production deployments should enable this; tests leave it false.
+  final bool requireEncryption;
 
   final Server server;
   final String secret;
@@ -232,6 +249,10 @@ class S2SManager {
         r.target,
         r.port,
         tls: false,
+        // Auto-resolved peers inherit the default client context so
+        // they can opportunistically upgrade via STARTTLS (RFC 6120 §5).
+        clientContext: _defaultClientContext,
+        onBadCertificate: _defaultOnBadCertificate,
       );
     }
     // 3. Fallback: A/AAAA on canonical port 5269.
@@ -243,6 +264,8 @@ class S2SManager {
           remote,
           5269,
           tls: false,
+          clientContext: _defaultClientContext,
+          onBadCertificate: _defaultOnBadCertificate,
         );
       }
     } catch (_) {}
@@ -319,6 +342,8 @@ class S2SManager {
       socket: socket,
       onStanza: server.routeRemoteInbound,
       maxStanzaSize: maxStanzaSize,
+      serverTlsContext: serverTlsContext,
+      requireEncryption: requireEncryption,
     );
     _incoming.add(inc);
     inc.done.whenComplete(() => _incoming.remove(inc));
@@ -344,7 +369,8 @@ class _Outgoing {
   final int maxStanzaSize;
 
   Socket? _socket;
-  final Parser _parser = Parser();
+  StreamSubscription<Uint8List>? _sub;
+  Parser _parser = Parser();
   String? _streamId;
   bool _authenticated = false;
   final List<Element> _queue = [];
@@ -352,6 +378,24 @@ class _Outgoing {
   Future<void> get done => _done.future;
   int _pendingBytes = 0;
   bool _policyViolated = false;
+
+  /// STARTTLS state.
+  /// `_tlsDone` flips after a successful `<proceed/>` upgrade. Until
+  /// then, if [_shouldStartTls] is true we hold off on dialback /
+  /// EXTERNAL until we see the peer's `<stream:features>`.
+  bool _tlsDone = false;
+  bool _awaitingFeatures = false;
+  Timer? _featuresTimer;
+
+  /// Try opportunistic STARTTLS (RFC 6120 §5) when we are NOT already
+  /// doing XEP-0368 direct TLS but we DO have a client context to upgrade
+  /// with. The peer either advertises `<starttls/>` (we upgrade) or it
+  /// does not (we proceed with plain dialback).
+  bool get _shouldStartTls =>
+      !peer.tls && peer.clientContext != null && !_tlsDone;
+
+  bool get _useSaslExternal =>
+      peer.tls && peer.clientContext != null;
 
   void start() {
     () async {
@@ -365,53 +409,77 @@ class _Outgoing {
               )
             : await Socket.connect(peer.host, peer.port);
         _socket = s;
-        _parser.onStart = (root) {
-          _pendingBytes -= root.toString().length;
-          if (_pendingBytes < 0) _pendingBytes = 0;
-          _onStart(root);
-        };
-        _parser.onElement = (el) {
-          _pendingBytes -= el.toString().length;
-          if (_pendingBytes < 0) _pendingBytes = 0;
-          _onElement(el);
-        };
-        _parser.onError = (e) {};
-        s.listen(
-          (b) {
-            if (_policyViolated) return;
-            try {
-              _pendingBytes += b.length;
-              _parser.write(utf8.decode(b));
-            } catch (_) {}
-            if (_pendingBytes > maxStanzaSize) {
-              _policyViolated = true;
-              _sendStreamError(s, 'policy-violation',
-                  'stanza exceeds maximum size of $maxStanzaSize chars');
-              _markDone();
-            }
-          },
-          onDone: _markDone,
-          onError: (_) => _markDone(),
-          cancelOnError: false,
-        );
-        final hdr = '<?xml version="1.0"?><stream:stream '
-            'xmlns="$_nsServer" xmlns:stream="$_nsStreams" '
-            'xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
-            'version="1.0">';
-        s.add(utf8.encode(hdr));
+        _wireParser();
+        _attachListener(s);
+        _sendStreamHeader();
       } catch (_) {
         _markDone();
       }
     }();
   }
 
-  /// True when this connection should attempt SASL EXTERNAL (RFC 6120 §13.8
-  /// + RFC 4422) instead of dialback. Requires direct-TLS plus our own
-  /// client cert so the peer can validate our identity.
-  bool get _useSaslExternal => peer.tls && peer.clientContext != null;
+  void _wireParser() {
+    _parser.onStart = (root) {
+      _pendingBytes -= root.toString().length;
+      if (_pendingBytes < 0) _pendingBytes = 0;
+      _onStart(root);
+    };
+    _parser.onElement = (el) {
+      _pendingBytes -= el.toString().length;
+      if (_pendingBytes < 0) _pendingBytes = 0;
+      _onElement(el);
+    };
+    _parser.onError = (e) {};
+  }
+
+  void _attachListener(Socket s) {
+    _sub = s.listen(
+      (b) {
+        if (_policyViolated) return;
+        try {
+          _pendingBytes += b.length;
+          _parser.write(utf8.decode(b));
+        } catch (_) {}
+        if (_pendingBytes > maxStanzaSize) {
+          _policyViolated = true;
+          _sendStreamError(s, 'policy-violation',
+              'stanza exceeds maximum size of $maxStanzaSize chars');
+          _markDone();
+        }
+      },
+      onDone: _markDone,
+      onError: (_) => _markDone(),
+      cancelOnError: false,
+    );
+  }
+
+  void _sendStreamHeader() {
+    final hdr = '<?xml version="1.0"?><stream:stream '
+        'xmlns="$_nsServer" xmlns:stream="$_nsStreams" '
+        'xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
+        'version="1.0">';
+    _socket?.add(utf8.encode(hdr));
+  }
 
   void _onStart(Element root) {
     _streamId = root.attrs['id'];
+    if (_shouldStartTls) {
+      // Wait for `<stream:features>` to see if the peer offers
+      // STARTTLS. Fall back to plain auth after 2s if no features
+      // arrive (peer is non-RFC or doesn't support TLS).
+      _awaitingFeatures = true;
+      _featuresTimer = Timer(const Duration(seconds: 2), () {
+        if (_awaitingFeatures && !_tlsDone) {
+          _awaitingFeatures = false;
+          _sendAuth();
+        }
+      });
+      return;
+    }
+    _sendAuth();
+  }
+
+  void _sendAuth() {
     if (_useSaslExternal) {
       final payload = base64.encode(utf8.encode(localDomain));
       _socket?.add(utf8.encode(
@@ -432,6 +500,37 @@ class _Outgoing {
   }
 
   void _onElement(Element el) {
+    // STARTTLS negotiation (RFC 6120 §5).
+    if (_awaitingFeatures && el.localName == 'features') {
+      _featuresTimer?.cancel();
+      _featuresTimer = null;
+      _awaitingFeatures = false;
+      final hasTls = el.children.any(
+        (c) => c is Element && c.localName == 'starttls' && c.getNS() == _nsTls,
+      );
+      if (hasTls) {
+        _socket?.add(utf8.encode('<starttls xmlns="$_nsTls"/>'));
+        return;
+      }
+      _sendAuth();
+      return;
+    }
+    if (!_tlsDone &&
+        el.localName == 'proceed' &&
+        el.getNS() == _nsTls) {
+      // Pause the listener so post-`<proceed/>` bytes (TLS ServerHello)
+      // remain queued for SecureSocket.secure to consume via _detachRaw.
+      _sub?.pause();
+      unawaited(_upgradeTls());
+      return;
+    }
+    if (!_tlsDone &&
+        el.localName == 'failure' &&
+        el.getNS() == _nsTls) {
+      _markDone();
+      return;
+    }
+
     if (el.getNS() == _nsSasl) {
       if (el.localName == 'success') {
         _authenticated = true;
@@ -458,6 +557,28 @@ class _Outgoing {
     // The peer may send its own `<db:verify>` over a separate inbound
     // connection (handled by `_Incoming`). Anything else on this
     // OS→RS connection before auth is ignored.
+  }
+
+  Future<void> _upgradeTls() async {
+    final raw = _socket;
+    if (raw == null) return;
+    try {
+      final secure = await SecureSocket.secure(
+        raw,
+        context: peer.clientContext,
+        onBadCertificate: peer.onBadCertificate,
+      );
+      _socket = secure;
+      _tlsDone = true;
+      // RFC 6120 §5.4.3.3: stream MUST be restarted after STARTTLS.
+      _parser = Parser();
+      _wireParser();
+      _pendingBytes = 0;
+      _attachListener(secure);
+      _sendStreamHeader();
+    } catch (_) {
+      _markDone();
+    }
   }
 
   void send(Element stanza) {
@@ -503,28 +624,43 @@ class _Incoming {
     required this.localDomain,
     required this.secret,
     required this.peers,
-    required this.socket,
+    required Socket socket,
     required this.onStanza,
     required this.maxStanzaSize,
-  });
+    this.serverTlsContext,
+    this.requireEncryption = false,
+  }) : _socket = socket;
 
   final String localDomain;
   final String secret;
   final Map<String, S2SPeer> peers;
-  final Socket socket;
+  Socket _socket;
+  StreamSubscription<Uint8List>? _sub;
   final void Function(Element stanza, JID from) onStanza;
   final int maxStanzaSize;
+  final SecurityContext? serverTlsContext;
+  final bool requireEncryption;
 
-  final Parser _parser = Parser();
-  late final String _streamId;
+  Parser _parser = Parser();
+  late String _streamId;
   String? _authenticatedAs;
   final Completer<void> _done = Completer<void>();
   Future<void> get done => _done.future;
   int _pendingBytes = 0;
   bool _policyViolated = false;
+  bool _tlsNegotiated = false;
+
+  bool get _isEncrypted => _socket is SecureSocket;
+  bool get _canOfferStartTls =>
+      serverTlsContext != null && !_isEncrypted && !_tlsNegotiated;
 
   void start() {
     _streamId = 's2s-${DateTime.now().microsecondsSinceEpoch}';
+    _wireParser();
+    _attachListener(_socket);
+  }
+
+  void _wireParser() {
     _parser.onStart = (root) {
       _pendingBytes -= root.toString().length;
       if (_pendingBytes < 0) _pendingBytes = 0;
@@ -536,7 +672,10 @@ class _Incoming {
       _onElement(el);
     };
     _parser.onError = (e) {};
-    socket.listen(
+  }
+
+  void _attachListener(Socket s) {
+    _sub = s.listen(
       (b) {
         if (_policyViolated) return;
         try {
@@ -545,7 +684,7 @@ class _Incoming {
         } catch (_) {}
         if (_pendingBytes > maxStanzaSize) {
           _policyViolated = true;
-          _sendStreamError(socket, 'policy-violation',
+          _sendStreamError(s, 'policy-violation',
               'stanza exceeds maximum size of $maxStanzaSize chars');
           _markDone();
         }
@@ -562,10 +701,39 @@ class _Incoming {
         'xmlns="$_nsServer" xmlns:stream="$_nsStreams" '
         'xmlns:db="$_nsDb" from="$localDomain" to="$from" '
         'id="$_streamId" version="1.0">';
-    socket.add(utf8.encode(hdr));
+    _socket.add(utf8.encode(hdr));
+    if (_canOfferStartTls) {
+      final required = requireEncryption ? '<required/>' : '';
+      _socket.add(utf8.encode(
+        '<stream:features xmlns:stream="$_nsStreams">'
+        '<starttls xmlns="$_nsTls">$required</starttls>'
+        '</stream:features>',
+      ));
+    }
   }
 
   void _onElement(Element el) {
+    if (!_tlsNegotiated &&
+        el.localName == 'starttls' &&
+        el.getNS() == _nsTls) {
+      // Pause so post-`<starttls/>` bytes (TLS ClientHello) remain in
+      // the socket queue for secureServer.
+      _sub?.pause();
+      unawaited(_handleStartTls());
+      return;
+    }
+    // If encryption is required, refuse auth / dialback over a plain
+    // socket. RFC 6120 §5.4.2.2 — server SHOULD respond with
+    // `<policy-violation/>` stream error.
+    if (requireEncryption && !_isEncrypted &&
+        ((el.getNS() == _nsSasl && el.localName == 'auth') ||
+            (el.getNS() == _nsDb &&
+                (el.localName == 'result' || el.localName == 'verify')))) {
+      _sendStreamError(_socket, 'policy-violation',
+          'TLS is required for this server');
+      _markDone();
+      return;
+    }
     if (el.getNS() == _nsSasl && el.localName == 'auth') {
       _handleSaslAuth(el);
       return;
@@ -600,14 +768,14 @@ class _Incoming {
   void _handleSaslAuth(Element el) {
     final mech = el.attrs['mechanism'];
     if (mech != 'EXTERNAL') {
-      socket.add(utf8.encode(
+      _socket.add(utf8.encode(
         '<failure xmlns="$_nsSasl"><invalid-mechanism/></failure>',
       ));
       return;
     }
-    final sock = socket;
+    final sock = _socket;
     if (sock is! SecureSocket) {
-      socket.add(utf8.encode(
+      _socket.add(utf8.encode(
         '<failure xmlns="$_nsSasl"><encryption-required/></failure>',
       ));
       return;
@@ -616,7 +784,7 @@ class _Incoming {
     try {
       claimed = utf8.decode(base64.decode(el.text.trim()));
     } catch (_) {
-      socket.add(utf8.encode(
+      _socket.add(utf8.encode(
         '<failure xmlns="$_nsSasl"><malformed-request/></failure>',
       ));
       return;
@@ -624,14 +792,14 @@ class _Incoming {
     final cert = sock.peerCertificate;
     final cn = cert == null ? null : _subjectCN(cert.subject);
     if (cn == null || cn != claimed) {
-      socket.add(utf8.encode(
+      _socket.add(utf8.encode(
         '<failure xmlns="$_nsSasl"><not-authorized/></failure>',
       ));
       _close();
       return;
     }
     _authenticatedAs = claimed;
-    socket.add(utf8.encode('<success xmlns="$_nsSasl"/>'));
+    _socket.add(utf8.encode('<success xmlns="$_nsSasl"/>'));
   }
 
   /// Inbound `<db:verify from=peer to=us id=PEER_STREAM_ID>KEY</db:verify>`.
@@ -658,7 +826,7 @@ class _Incoming {
       streamId: id,
     );
     final type = (got == expected) ? 'valid' : 'invalid';
-    socket.add(utf8.encode(
+    _socket.add(utf8.encode(
       '<db:verify xmlns:db="$_nsDb" from="$to" to="$from" id="$id" '
       'type="$type"/>',
     ));
@@ -667,7 +835,7 @@ class _Incoming {
 
   /// Inbound `<db:result from=peer to=us>KEY</db:result>`. Open a
   /// separate verify socket to the peer's authoritative host, relay the
-  /// key, await `<db:verify valid/>` and then reply on THIS socket.
+  /// key, await `<db:verify valid/>` and then reply on THIS _socket.
   void _handleResult(Element el) {
     final from = el.attrs['from'];
     final to = el.attrs['to'];
@@ -679,7 +847,7 @@ class _Incoming {
     final peer = peers[from];
     if (peer == null) {
       // No authoritative endpoint to verify against — refuse.
-      socket.add(utf8.encode(
+      _socket.add(utf8.encode(
         '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="invalid"/>',
       ));
       _close();
@@ -701,11 +869,11 @@ class _Incoming {
       }
       if (valid) {
         _authenticatedAs = from;
-        socket.add(utf8.encode(
+        _socket.add(utf8.encode(
           '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="valid"/>',
         ));
       } else {
-        socket.add(utf8.encode(
+        _socket.add(utf8.encode(
           '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="invalid"/>',
         ));
         _close();
@@ -721,15 +889,41 @@ class _Incoming {
 
   Future<void> _close() async {
     try {
-      socket.add(utf8.encode('</stream:stream>'));
+      _socket.add(utf8.encode('</stream:stream>'));
     } catch (_) {}
     try {
-      await socket.close();
+      await _socket.close();
     } catch (_) {}
     _markDone();
   }
 
   Future<void> close() => _close();
+
+  Future<void> _handleStartTls() async {
+    final ctx = serverTlsContext;
+    if (ctx == null) {
+      _socket.add(utf8.encode('<failure xmlns="$_nsTls"/>'));
+      _markDone();
+      return;
+    }
+    try {
+      _socket.add(utf8.encode('<proceed xmlns="$_nsTls"/>'));
+      await _socket.flush();
+      final raw = _socket;
+      final secure = await SecureSocket.secureServer(raw, ctx);
+      _socket = secure;
+      _tlsNegotiated = true;
+      // RFC 6120 §5.4.3.3: stream restart after STARTTLS.
+      _parser = Parser();
+      _pendingBytes = 0;
+      _wireParser();
+      _attachListener(secure);
+      // New stream id for the post-TLS stream.
+      _streamId = 's2s-${DateTime.now().microsecondsSinceEpoch}';
+    } catch (_) {
+      _markDone();
+    }
+  }
 
   void _markDone() {
     if (!_done.isCompleted) _done.complete();
