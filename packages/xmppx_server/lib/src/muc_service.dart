@@ -10,56 +10,129 @@ class Hat {
   final String? title;
 }
 
-/// Minimal XEP-0045 (Multi-User Chat) service.
-///
-/// Supported:
-///   * room auto-creation on first join (presence to `room@muc/nick`)
-///   * occupant join broadcast with `<x xmlns='muc#user'><item/></x>`
-///   * self-presence with status code 110
-///   * groupchat message broadcast (`from=room/nick`)
-///   * occupant leave (presence type=unavailable) with broadcast
-///
-/// NOT supported (yet): room configuration, history, kick/ban, moderators,
-/// password rooms, anonymity modes, subject changes, disco#items room list.
+/// XEP-0045 affiliation values.
+abstract class MucAffiliation {
+  static const owner = 'owner';
+  static const admin = 'admin';
+  static const member = 'member';
+  static const none = 'none';
+  static const outcast = 'outcast';
+}
+
+/// XEP-0045 role values.
+abstract class MucRole {
+  static const moderator = 'moderator';
+  static const participant = 'participant';
+  static const visitor = 'visitor';
+  static const none = 'none';
+}
+
+/// Per-room configuration. Fields default to the open / public room
+/// behaviour that the original minimal implementation provided.
+class MucRoomConfig {
+  MucRoomConfig({
+    this.name = '',
+    this.description = '',
+    this.password,
+    this.membersOnly = false,
+    this.persistent = false,
+    this.isPublic = true,
+    this.changeSubjectByAll = true,
+    this.maxHistoryMessages = 20,
+  });
+
+  String name;
+  String description;
+  String? password;
+  bool membersOnly;
+  bool persistent;
+  bool isPublic;
+  bool changeSubjectByAll;
+  int maxHistoryMessages;
+}
+
+/// XEP-0045 (Multi-User Chat) service.
 class MucService {
-  MucService({required this.host, Map<String, List<Hat>>? hats})
-    : _hats = hats ?? const {};
+  MucService({
+    required this.host,
+    Map<String, List<Hat>>? hats,
+  }) : _hats = hats ?? const {};
 
   /// JID domain this service answers on (e.g. `conference.example.com`).
   final String host;
 
-  /// XEP-0317 hats keyed by full occupant JID `room@host/nick`.
   final Map<String, List<Hat>> _hats;
-
-  void _stampHats(Element p, String roomBare, String nick) {
-    final hats = _hats['$roomBare/$nick'];
-    if (hats == null || hats.isEmpty) return;
-    final h = p.c('hats', {'xmlns': nsHats});
-    for (final entry in hats) {
-      final attrs = <String, String>{'uri': entry.uri};
-      if (entry.title != null) attrs['title'] = entry.title!;
-      h.c('hat', attrs);
-    }
-  }
 
   final Map<String, _Room> _rooms = {};
 
-  /// Number of rooms currently tracked (test helper).
-  int get roomCount => _rooms.length;
-
-  /// Bare JIDs of all rooms (for disco#items on the MUC host).
-  Iterable<String> get roomJids => _rooms.keys;
-
-  /// Nicks of the occupants of [roomBareJid], in no particular order.
-  Iterable<String> occupantsOf(String roomBareJid) {
-    final r = _rooms[roomBareJid];
-    if (r == null) return const [];
-    return r.byNick.keys;
+  /// Pre-register / configure a room before any joiner arrives, or
+  /// update an existing room.
+  void registerRoom(
+    String bareJid, {
+    MucRoomConfig? config,
+    Map<String, String> affiliations = const {},
+  }) {
+    final cfg = config ?? MucRoomConfig();
+    final r = _rooms.putIfAbsent(bareJid, () => _Room(bareJid, cfg));
+    r.config = cfg;
+    affiliations.forEach((j, a) => r.affiliations[j] = a);
   }
 
-  /// Handle a stanza addressed to this MUC domain. Returns true if the
-  /// stanza was consumed.
-  bool dispatch(Element stanza, JID from, void Function(JID, Element) deliver) {
+  int get roomCount => _rooms.length;
+  Iterable<String> get roomJids => _rooms.keys;
+  Iterable<String> get publicRoomJids =>
+      _rooms.values.where((r) => r.config.isPublic).map((r) => r.bareJid);
+
+  Iterable<String> occupantsOf(String roomBareJid) =>
+      _rooms[roomBareJid]?.byNick.keys ?? const [];
+
+  Map<String, String> affiliationsOf(String roomBareJid) {
+    final r = _rooms[roomBareJid];
+    if (r == null) return const {};
+    return Map.unmodifiable(r.affiliations);
+  }
+
+  String subjectOf(String roomBareJid) =>
+      _rooms[roomBareJid]?.subject ?? '';
+
+  /// Disco#info answer body for [roomBareJid] (or null if unknown).
+  Element? roomDiscoInfo(String roomBareJid) {
+    final r = _rooms[roomBareJid];
+    if (r == null) return null;
+    final q = Element('query', {'xmlns': nsDiscoInfo});
+    q.c('identity', {
+      'category': 'conference',
+      'type': 'text',
+      if (r.config.name.isNotEmpty) 'name': r.config.name,
+    });
+    q.c('feature', {'var': nsMuc});
+    q.c('feature', {
+      'var': r.config.isPublic ? 'muc_public' : 'muc_hidden',
+    });
+    q.c('feature', {
+      'var': r.config.persistent ? 'muc_persistent' : 'muc_temporary',
+    });
+    q.c('feature', {
+      'var': r.config.password == null
+          ? 'muc_unsecured'
+          : 'muc_passwordprotected',
+    });
+    q.c('feature', {
+      'var': r.config.membersOnly ? 'muc_membersonly' : 'muc_open',
+    });
+    q.c('feature', {'var': nsOccupantId});
+
+    final x = q.c('x', {'xmlns': nsXData, 'type': 'result'});
+    _formField(x, 'FORM_TYPE', nsMucRoominfo, hidden: true);
+    _formField(x, 'muc#roominfo_description', r.config.description);
+    _formField(x, 'muc#roomconfig_roomname', r.config.name);
+    _formField(x, 'muc#roominfo_occupants', '${r.byNick.length}');
+    _formField(x, 'muc#roominfo_subject', r.subject);
+    return q;
+  }
+
+  bool dispatch(
+      Element stanza, JID from, void Function(JID, Element) deliver) {
     final to = stanza.attrs['to'];
     if (to == null || to.isEmpty) return false;
     final toJid = parseJid(to);
@@ -90,6 +163,10 @@ class MucService {
     }
   }
 
+  // ====================================================================
+  // Presence
+  // ====================================================================
+
   void _handlePresence(
     Element pres,
     JID from,
@@ -109,29 +186,74 @@ class MucService {
       return;
     }
 
-    if (nick.isEmpty) {
-      // Presence to bare room JID with no nick is an error.
-      return;
-    }
+    if (nick.isEmpty) return;
 
-    // Nick collision: another occupant already uses this nick.
-    if (room != null && room.byNick.containsKey(nick)) {
-      final clash = room.byNick[nick]!;
-      if (clash.fullJid.toString() != from.toString()) {
-        final err = Element('presence', {
-          'from': '$roomBare/$nick',
-          'to': from.toString(),
-          'type': 'error',
-        });
-        err.c('error', {'type': 'cancel', 'by': roomBare}).c('conflict', {
-          'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas',
-        });
-        deliver(from, err);
+    final senderBare = from.bare().toString();
+    final mucX = pres.getChild('x', nsMuc);
+
+    if (room != null) {
+      // Outcast.
+      if (room.affiliations[senderBare] == MucAffiliation.outcast) {
+        _sendPresenceError(roomBare, nick, from, 'forbidden', 'auth', deliver);
         return;
+      }
+      // Members-only.
+      if (room.config.membersOnly) {
+        final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+        const allowed = {
+          MucAffiliation.owner,
+          MucAffiliation.admin,
+          MucAffiliation.member,
+        };
+        if (!allowed.contains(aff)) {
+          _sendPresenceError(
+            roomBare,
+            nick,
+            from,
+            'registration-required',
+            'auth',
+            deliver,
+          );
+          return;
+        }
+      }
+      // Password.
+      if (room.config.password != null) {
+        final supplied = mucX?.getChildText('password');
+        if (supplied != room.config.password) {
+          _sendPresenceError(
+            roomBare,
+            nick,
+            from,
+            'not-authorized',
+            'auth',
+            deliver,
+          );
+          return;
+        }
+      }
+      // Nick collision.
+      if (room.byNick.containsKey(nick)) {
+        final clash = room.byNick[nick]!;
+        if (clash.fullJid.toString() != from.toString()) {
+          _sendPresenceError(
+              roomBare, nick, from, 'conflict', 'cancel', deliver);
+          return;
+        }
       }
     }
 
-    room ??= _rooms.putIfAbsent(roomBare, () => _Room(roomBare));
+    final isNewRoom = room == null;
+    room ??= _rooms.putIfAbsent(
+      roomBare,
+      () => _Room(roomBare, MucRoomConfig()),
+    );
+    if (isNewRoom) {
+      room.affiliations[senderBare] = MucAffiliation.owner;
+    }
+
+    final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+    final role = _roleFor(aff);
     final occupant = _Occupant(nick: nick, fullJid: from);
     room.byNick[nick] = occupant;
     room.byFullJid[from.toString()] = occupant;
@@ -139,48 +261,184 @@ class MucService {
     // Send each existing occupant's presence to the joiner.
     for (final o in room.byNick.values) {
       if (o.fullJid.toString() == from.toString()) continue;
-      final p = Element('presence', {
-        'from': '$roomBare/${o.nick}',
-        'to': from.toString(),
-      });
-      p.c('x', {'xmlns': nsMucUser}).c('item', {
-        'affiliation': 'none',
-        'role': 'participant',
-      });
-      p.c('occupant-id', {'xmlns': nsOccupantId, 'id': o.occupantId});
-      _stampHats(p, roomBare, o.nick);
-      deliver(from, p);
+      final oAff = room.affiliations[o.fullJid.bare().toString()] ??
+          MucAffiliation.none;
+      deliver(
+        from,
+        _buildOccupantPresence(
+          roomBare: roomBare,
+          occupant: o,
+          to: from,
+          affiliation: oAff,
+          role: _roleFor(oAff),
+          selfCode: false,
+        ),
+      );
     }
 
-    // Broadcast the joiner's presence to all occupants (incl. self with 110).
+    // Broadcast joiner.
     for (final o in room.byNick.values) {
-      final p = Element('presence', {
-        'from': '$roomBare/$nick',
-        'to': o.fullJid.toString(),
+      deliver(
+        o.fullJid,
+        _buildOccupantPresence(
+          roomBare: roomBare,
+          occupant: occupant,
+          to: o.fullJid,
+          affiliation: aff,
+          role: role,
+          selfCode: o.fullJid.toString() == from.toString(),
+          newRoomCode: isNewRoom && o.fullJid.toString() == from.toString(),
+        ),
+      );
+    }
+
+    // History, then subject.
+    _deliverHistory(room, from, mucX, deliver);
+    if (room.subject.isNotEmpty || room.subjectSetAt != null) {
+      final m = Element('message', {
+        'from': room.subjectFrom ?? roomBare,
+        'to': from.toString(),
+        'type': 'groupchat',
       });
-      final x = p.c('x', {'xmlns': nsMucUser});
-      x.c('item', {'affiliation': 'none', 'role': 'participant'});
-      if (o.fullJid.toString() == from.toString()) {
-        x.c('status', {'code': '110'});
-      }
-      p.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
-      _stampHats(p, roomBare, occupant.nick);
-      deliver(o.fullJid, p);
+      m.c('subject').t(room.subject);
+      deliver(from, m);
     }
   }
 
-  /// XEP-0410 MUC Self-Ping: an occupant pings its own occupant JID
-  /// (`room@host/nick`). Reply with iq-result if the sender is still a
-  /// joined occupant with that nick; otherwise `<not-acceptable/>`.
+  String _roleFor(String affiliation) {
+    switch (affiliation) {
+      case MucAffiliation.owner:
+      case MucAffiliation.admin:
+        return MucRole.moderator;
+      case MucAffiliation.outcast:
+        return MucRole.none;
+      default:
+        return MucRole.participant;
+    }
+  }
+
+  Element _buildOccupantPresence({
+    required String roomBare,
+    required _Occupant occupant,
+    required JID to,
+    required String affiliation,
+    required String role,
+    required bool selfCode,
+    bool newRoomCode = false,
+  }) {
+    final p = Element('presence', {
+      'from': '$roomBare/${occupant.nick}',
+      'to': to.toString(),
+    });
+    final x = p.c('x', {'xmlns': nsMucUser});
+    x.c('item', {
+      'affiliation': affiliation,
+      'role': role,
+    });
+    if (selfCode) {
+      x.c('status', {'code': '110'});
+      if (newRoomCode) x.c('status', {'code': '201'});
+    }
+    p.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
+    _stampHats(p, roomBare, occupant.nick);
+    return p;
+  }
+
+  void _sendPresenceError(
+    String roomBare,
+    String nick,
+    JID to,
+    String condition,
+    String etype,
+    void Function(JID, Element) deliver,
+  ) {
+    final err = Element('presence', {
+      'from': '$roomBare/$nick',
+      'to': to.toString(),
+      'type': 'error',
+    });
+    err
+        .c('error', {'type': etype, 'by': roomBare})
+        .c(condition, {'xmlns': nsStanzas});
+    deliver(to, err);
+  }
+
+  // ====================================================================
+  // History
+  // ====================================================================
+
+  void _deliverHistory(
+    _Room room,
+    JID to,
+    Element? mucX,
+    void Function(JID, Element) deliver,
+  ) {
+    if (room.config.maxHistoryMessages <= 0) return;
+    if (room.history.isEmpty) return;
+    var max = room.config.maxHistoryMessages;
+    final history = mucX?.getChild('history');
+    if (history != null) {
+      final stanzasAttr = history.attrs['maxstanzas'];
+      if (stanzasAttr != null) {
+        max = int.tryParse(stanzasAttr) ?? max;
+      }
+      if (max == 0) return;
+    }
+    final slice = room.history.length <= max
+        ? room.history
+        : room.history.sublist(room.history.length - max);
+    for (final h in slice) {
+      final m = Element('message', {
+        'from': '${room.bareJid}/${h.nick}',
+        'to': to.toString(),
+        'type': 'groupchat',
+      });
+      if (h.body != null) m.c('body').t(h.body!);
+      m.c('delay', {
+        'xmlns': nsOfflineDelay,
+        'from': room.bareJid,
+        'stamp': h.at.toUtc().toIso8601String(),
+      });
+      m.c('occupant-id', {'xmlns': nsOccupantId, 'id': h.occupantId});
+      deliver(to, m);
+    }
+  }
+
+  // ====================================================================
+  // IQ
+  // ====================================================================
+
   bool _handleIq(
     Element iq,
     JID from,
     JID toJid,
     void Function(JID, Element) deliver,
   ) {
-    if (iq.attrs['type'] != 'get') return false;
-    final ping = iq.getChild('ping', nsPing);
-    if (ping == null) return false;
+    final type = iq.attrs['type'];
+    final id = iq.attrs['id'] ?? '';
+
+    if (type == 'get' && iq.getChild('ping', nsPing) != null) {
+      return _handleSelfPing(iq, from, toJid, deliver);
+    }
+
+    final ownerQ = iq.getChild('query', nsMucOwner);
+    if (ownerQ != null) {
+      return _handleOwnerIq(iq, from, toJid, type, id, ownerQ, deliver);
+    }
+
+    final adminQ = iq.getChild('query', nsMucAdmin);
+    if (adminQ != null) {
+      return _handleAdminIq(iq, from, toJid, type, id, adminQ, deliver);
+    }
+    return false;
+  }
+
+  bool _handleSelfPing(
+    Element iq,
+    JID from,
+    JID toJid,
+    void Function(JID, Element) deliver,
+  ) {
     final id = iq.attrs['id'] ?? '';
     final roomBare = toJid.bare().toString();
     final nick = toJid.resource;
@@ -189,26 +447,425 @@ class MucService {
     final stillJoined =
         occupant != null && nick.isNotEmpty && occupant.nick == nick;
     if (stillJoined) {
-      final result = Element('iq', {
-        'from': toJid.toString(),
-        'to': from.toString(),
-        'id': id,
-        'type': 'result',
-      });
-      deliver(from, result);
+      deliver(
+        from,
+        Element('iq', {
+          'from': toJid.toString(),
+          'to': from.toString(),
+          'id': id,
+          'type': 'result',
+        }),
+      );
     } else {
-      final err = Element('iq', {
-        'from': toJid.toString(),
-        'to': from.toString(),
-        'id': id,
-        'type': 'error',
-      });
-      final e = err.c('error', {'type': 'cancel'});
-      e.c('not-acceptable', {'xmlns': 'urn:ietf:params:xml:ns:xmpp-stanzas'});
-      deliver(from, err);
+      _sendIqError(toJid, from, id, 'not-acceptable', 'cancel', deliver);
     }
     return true;
   }
+
+  bool _handleOwnerIq(
+    Element iq,
+    JID from,
+    JID toJid,
+    String? type,
+    String id,
+    Element ownerQ,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final senderBare = from.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+      return true;
+    }
+    final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+    if (aff != MucAffiliation.owner) {
+      _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+      return true;
+    }
+
+    if (type == 'get') {
+      _replyOwnerConfigForm(toJid, from, id, room, deliver);
+      return true;
+    }
+    if (type != 'set') {
+      _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+      return true;
+    }
+
+    final destroy = ownerQ.getChild('destroy');
+    if (destroy != null) {
+      _destroyRoom(room, destroy, deliver);
+      _sendIqResult(toJid, from, id, deliver);
+      return true;
+    }
+
+    final x = ownerQ.getChild('x', nsXData);
+    if (x != null) {
+      _applyConfigForm(room, x);
+      _sendIqResult(toJid, from, id, deliver);
+      return true;
+    }
+
+    _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+    return true;
+  }
+
+  void _replyOwnerConfigForm(
+    JID toJid,
+    JID from,
+    String id,
+    _Room room,
+    void Function(JID, Element) deliver,
+  ) {
+    final iq = Element('iq', {
+      'from': toJid.bare().toString(),
+      'to': from.toString(),
+      'id': id,
+      'type': 'result',
+    });
+    final q = iq.c('query', {'xmlns': nsMucOwner});
+    final x = q.c('x', {'xmlns': nsXData, 'type': 'form'});
+    _formField(x, 'FORM_TYPE', nsMucRoomconfig, hidden: true);
+    _formField(x, 'muc#roomconfig_roomname', room.config.name,
+        ftype: 'text-single');
+    _formField(x, 'muc#roomconfig_roomdesc', room.config.description,
+        ftype: 'text-single');
+    _formField(
+      x,
+      'muc#roomconfig_passwordprotectedroom',
+      room.config.password != null ? '1' : '0',
+      ftype: 'boolean',
+    );
+    _formField(
+      x,
+      'muc#roomconfig_roomsecret',
+      room.config.password ?? '',
+      ftype: 'text-private',
+    );
+    _formField(
+      x,
+      'muc#roomconfig_membersonly',
+      room.config.membersOnly ? '1' : '0',
+      ftype: 'boolean',
+    );
+    _formField(
+      x,
+      'muc#roomconfig_persistentroom',
+      room.config.persistent ? '1' : '0',
+      ftype: 'boolean',
+    );
+    _formField(
+      x,
+      'muc#roomconfig_publicroom',
+      room.config.isPublic ? '1' : '0',
+      ftype: 'boolean',
+    );
+    _formField(
+      x,
+      'muc#roomconfig_changesubject',
+      room.config.changeSubjectByAll ? '1' : '0',
+      ftype: 'boolean',
+    );
+    _formField(
+      x,
+      'muc#roomconfig_historylength',
+      '${room.config.maxHistoryMessages}',
+      ftype: 'text-single',
+    );
+    deliver(from, iq);
+  }
+
+  void _applyConfigForm(_Room room, Element x) {
+    String? readField(String name) {
+      for (final f in x.getChildren('field')) {
+        if (f.attrs['var'] == name) return f.getChildText('value');
+      }
+      return null;
+    }
+
+    bool readBool(String name, bool current) {
+      final v = readField(name);
+      if (v == null) return current;
+      return v == '1' || v == 'true';
+    }
+
+    int readInt(String name, int current) {
+      final v = readField(name);
+      if (v == null) return current;
+      return int.tryParse(v) ?? current;
+    }
+
+    room.config.name = readField('muc#roomconfig_roomname') ?? room.config.name;
+    room.config.description =
+        readField('muc#roomconfig_roomdesc') ?? room.config.description;
+    final pwProt = readBool(
+      'muc#roomconfig_passwordprotectedroom',
+      room.config.password != null,
+    );
+    final pw = readField('muc#roomconfig_roomsecret');
+    if (pwProt && pw != null && pw.isNotEmpty) {
+      room.config.password = pw;
+    } else if (!pwProt) {
+      room.config.password = null;
+    }
+    room.config.membersOnly =
+        readBool('muc#roomconfig_membersonly', room.config.membersOnly);
+    room.config.persistent =
+        readBool('muc#roomconfig_persistentroom', room.config.persistent);
+    room.config.isPublic =
+        readBool('muc#roomconfig_publicroom', room.config.isPublic);
+    room.config.changeSubjectByAll = readBool(
+      'muc#roomconfig_changesubject',
+      room.config.changeSubjectByAll,
+    );
+    room.config.maxHistoryMessages = readInt(
+      'muc#roomconfig_historylength',
+      room.config.maxHistoryMessages,
+    );
+  }
+
+  void _destroyRoom(
+    _Room room,
+    Element destroy,
+    void Function(JID, Element) deliver,
+  ) {
+    final reason = destroy.getChildText('reason');
+    final altJid = destroy.attrs['jid'];
+    for (final o in room.byNick.values.toList()) {
+      final p = Element('presence', {
+        'from': '${room.bareJid}/${o.nick}',
+        'to': o.fullJid.toString(),
+        'type': 'unavailable',
+      });
+      final x = p.c('x', {'xmlns': nsMucUser});
+      x.c('item', {
+        'affiliation': MucAffiliation.none,
+        'role': MucRole.none,
+      });
+      final d = x.c('destroy');
+      if (altJid != null && altJid.isNotEmpty) d.attrs['jid'] = altJid;
+      if (reason != null && reason.isNotEmpty) d.c('reason').t(reason);
+      deliver(o.fullJid, p);
+    }
+    _rooms.remove(room.bareJid);
+  }
+
+  bool _handleAdminIq(
+    Element iq,
+    JID from,
+    JID toJid,
+    String? type,
+    String id,
+    Element adminQ,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+      return true;
+    }
+    final senderBare = from.bare().toString();
+    final senderAff = room.affiliations[senderBare] ?? MucAffiliation.none;
+    final isOwner = senderAff == MucAffiliation.owner;
+    final isAdmin = isOwner || senderAff == MucAffiliation.admin;
+
+    if (type == 'get') {
+      final filter = adminQ.getChild('item');
+      if (filter == null) {
+        _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+        return true;
+      }
+      if (!isAdmin) {
+        _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+        return true;
+      }
+      _replyAdminList(toJid, from, id, room, filter, deliver);
+      return true;
+    }
+    if (type != 'set') {
+      _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+      return true;
+    }
+    if (!isAdmin) {
+      _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+      return true;
+    }
+
+    for (final item in adminQ.getChildren('item')) {
+      final newAff = item.attrs['affiliation'];
+      final newRole = item.attrs['role'];
+      final targetJid = item.attrs['jid'];
+      final targetNick = item.attrs['nick'];
+      final reason = item.getChildText('reason');
+
+      if (newAff != null) {
+        if ((newAff == MucAffiliation.owner ||
+                newAff == MucAffiliation.admin) &&
+            !isOwner) {
+          _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+          return true;
+        }
+        if (targetJid == null || targetJid.isEmpty) {
+          _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+          return true;
+        }
+        _changeAffiliation(room, targetJid, newAff, reason, deliver);
+      } else if (newRole != null) {
+        if (targetNick == null || targetNick.isEmpty) {
+          _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+          return true;
+        }
+        _changeRole(room, targetNick, newRole, reason, deliver);
+      }
+    }
+    _sendIqResult(toJid, from, id, deliver);
+    return true;
+  }
+
+  void _replyAdminList(
+    JID toJid,
+    JID from,
+    String id,
+    _Room room,
+    Element filter,
+    void Function(JID, Element) deliver,
+  ) {
+    final aff = filter.attrs['affiliation'];
+    final iq = Element('iq', {
+      'from': toJid.bare().toString(),
+      'to': from.toString(),
+      'id': id,
+      'type': 'result',
+    });
+    final q = iq.c('query', {'xmlns': nsMucAdmin});
+    if (aff != null) {
+      room.affiliations.forEach((j, a) {
+        if (a == aff) q.c('item', {'affiliation': a, 'jid': j});
+      });
+    }
+    deliver(from, iq);
+  }
+
+  void _changeAffiliation(
+    _Room room,
+    String targetBare,
+    String newAff,
+    String? reason,
+    void Function(JID, Element) deliver,
+  ) {
+    if (newAff == MucAffiliation.none) {
+      room.affiliations.remove(targetBare);
+    } else {
+      room.affiliations[targetBare] = newAff;
+    }
+    if (newAff == MucAffiliation.outcast) {
+      for (final o in room.byNick.values.toList()) {
+        if (o.fullJid.bare().toString() == targetBare) {
+          _ejectOccupant(room, o, reason, code: '301', deliver: deliver);
+        }
+      }
+    } else {
+      for (final o in room.byNick.values) {
+        if (o.fullJid.bare().toString() == targetBare) {
+          _broadcastItemUpdate(room, o, newAff, _roleFor(newAff), deliver);
+        }
+      }
+    }
+  }
+
+  void _changeRole(
+    _Room room,
+    String targetNick,
+    String newRole,
+    String? reason,
+    void Function(JID, Element) deliver,
+  ) {
+    final occ = room.byNick[targetNick];
+    if (occ == null) return;
+    if (newRole == MucRole.none) {
+      _ejectOccupant(room, occ, reason, code: '307', deliver: deliver);
+      return;
+    }
+    final aff = room.affiliations[occ.fullJid.bare().toString()] ??
+        MucAffiliation.none;
+    _broadcastItemUpdate(room, occ, aff, newRole, deliver);
+  }
+
+  void _broadcastItemUpdate(
+    _Room room,
+    _Occupant occ,
+    String affiliation,
+    String role,
+    void Function(JID, Element) deliver,
+  ) {
+    for (final o in room.byNick.values) {
+      final p = Element('presence', {
+        'from': '${room.bareJid}/${occ.nick}',
+        'to': o.fullJid.toString(),
+      });
+      final x = p.c('x', {'xmlns': nsMucUser});
+      x.c('item', {'affiliation': affiliation, 'role': role});
+      if (o.fullJid.toString() == occ.fullJid.toString()) {
+        x.c('status', {'code': '110'});
+      }
+      p.c('occupant-id', {'xmlns': nsOccupantId, 'id': occ.occupantId});
+      deliver(o.fullJid, p);
+    }
+  }
+
+  void _ejectOccupant(
+    _Room room,
+    _Occupant occ,
+    String? reason, {
+    required String code,
+    required void Function(JID, Element) deliver,
+  }) {
+    room.byNick.remove(occ.nick);
+    room.byFullJid.remove(occ.fullJid.toString());
+
+    final p1 = Element('presence', {
+      'from': '${room.bareJid}/${occ.nick}',
+      'to': occ.fullJid.toString(),
+      'type': 'unavailable',
+    });
+    final x1 = p1.c('x', {'xmlns': nsMucUser});
+    x1.c('item', {
+      'affiliation': MucAffiliation.none,
+      'role': MucRole.none,
+    });
+    x1.c('status', {'code': '110'});
+    x1.c('status', {'code': code});
+    if (reason != null && reason.isNotEmpty) p1.c('status').t(reason);
+    p1.c('occupant-id', {'xmlns': nsOccupantId, 'id': occ.occupantId});
+    deliver(occ.fullJid, p1);
+
+    for (final o in room.byNick.values) {
+      final p = Element('presence', {
+        'from': '${room.bareJid}/${occ.nick}',
+        'to': o.fullJid.toString(),
+        'type': 'unavailable',
+      });
+      final x = p.c('x', {'xmlns': nsMucUser});
+      x.c('item', {
+        'affiliation': MucAffiliation.none,
+        'role': MucRole.none,
+      });
+      x.c('status', {'code': code});
+      if (reason != null && reason.isNotEmpty) p.c('status').t(reason);
+      p.c('occupant-id', {'xmlns': nsOccupantId, 'id': occ.occupantId});
+      deliver(o.fullJid, p);
+    }
+
+    if (room.byNick.isEmpty && !room.config.persistent) {
+      _rooms.remove(room.bareJid);
+    }
+  }
+
+  // ====================================================================
+  // Message
+  // ====================================================================
 
   void _handleMessage(
     Element msg,
@@ -217,24 +874,69 @@ class MucService {
     void Function(JID, Element) deliver,
   ) {
     final type = msg.attrs['type'];
-    if (type != 'groupchat') return; // private messages not implemented
+    if (type != 'groupchat') return;
     final roomBare = toJid.bare().toString();
     final room = _rooms[roomBare];
     if (room == null) return;
     final occupant = room.byFullJid[from.toString()];
     if (occupant == null) return;
+
+    final subjectChild = msg.getChild('subject');
+    final body = msg.getChildText('body');
+    final senderBare = from.bare().toString();
+    final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+    final isMod = aff == MucAffiliation.owner || aff == MucAffiliation.admin;
+
+    if (subjectChild != null && body == null) {
+      if (!room.config.changeSubjectByAll && !isMod) {
+        final err = Element('message', {
+          'from': roomBare,
+          'to': from.toString(),
+          'type': 'error',
+        });
+        err.c('error', {'type': 'auth'}).c('forbidden', {'xmlns': nsStanzas});
+        deliver(from, err);
+        return;
+      }
+      final newSubject =
+          subjectChild.children.whereType<String>().join();
+      room.subject = newSubject;
+      room.subjectFrom = '$roomBare/${occupant.nick}';
+      room.subjectSetAt = DateTime.now().toUtc();
+      for (final o in room.byNick.values) {
+        final m = Element('message', {
+          'from': '$roomBare/${occupant.nick}',
+          'to': o.fullJid.toString(),
+          'type': 'groupchat',
+        });
+        m.c('subject').t(newSubject);
+        deliver(o.fullJid, m);
+      }
+      return;
+    }
+
     for (final o in room.byNick.values) {
       final m = Element('message', {
         'from': '$roomBare/${occupant.nick}',
         'to': o.fullJid.toString(),
         'type': 'groupchat',
       });
-      final body = msg.getChildText('body');
       if (body != null) m.c('body').t(body);
       m.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
       deliver(o.fullJid, m);
     }
+    if (room.config.maxHistoryMessages > 0) {
+      room.pushHistory(
+        nick: occupant.nick,
+        body: body,
+        occupantId: occupant.occupantId,
+      );
+    }
   }
+
+  // ====================================================================
+  // Leave
+  // ====================================================================
 
   void _leave(
     _Room room,
@@ -251,12 +953,14 @@ class MucService {
       'type': 'unavailable',
     });
     final x = unav.c('x', {'xmlns': nsMucUser});
-    x.c('item', {'affiliation': 'none', 'role': 'none'});
+    x.c('item', {
+      'affiliation': MucAffiliation.none,
+      'role': MucRole.none,
+    });
     x.c('status', {'code': '110'});
     if (status != null) unav.c('status').t(status);
     unav.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
     deliver(occupant.fullJid, unav);
-    // Notify remaining occupants.
     for (final o in room.byNick.values) {
       final p = Element('presence', {
         'from': '$roomBare/${occupant.nick}',
@@ -264,33 +968,122 @@ class MucService {
         'type': 'unavailable',
       });
       p.c('x', {'xmlns': nsMucUser}).c('item', {
-        'affiliation': 'none',
-        'role': 'none',
+        'affiliation': MucAffiliation.none,
+        'role': MucRole.none,
       });
       if (status != null) p.c('status').t(status);
       p.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
       deliver(o.fullJid, p);
     }
-    if (room.byNick.isEmpty) {
+    if (room.byNick.isEmpty && !room.config.persistent) {
       _rooms.remove(roomBare);
+    }
+  }
+
+  // ====================================================================
+  // Helpers
+  // ====================================================================
+
+  void _stampHats(Element p, String roomBare, String nick) {
+    final hats = _hats['$roomBare/$nick'];
+    if (hats == null || hats.isEmpty) return;
+    final h = p.c('hats', {'xmlns': nsHats});
+    for (final entry in hats) {
+      final attrs = <String, String>{'uri': entry.uri};
+      if (entry.title != null) attrs['title'] = entry.title!;
+      h.c('hat', attrs);
+    }
+  }
+
+  void _formField(
+    Element x,
+    String varName,
+    String value, {
+    bool hidden = false,
+    String? ftype,
+  }) {
+    final attrs = <String, String>{'var': varName};
+    if (hidden) attrs['type'] = 'hidden';
+    if (!hidden && ftype != null) attrs['type'] = ftype;
+    final f = x.c('field', attrs);
+    f.c('value').t(value);
+  }
+
+  void _sendIqResult(
+    JID toJid,
+    JID from,
+    String id,
+    void Function(JID, Element) deliver,
+  ) {
+    final iq = Element('iq', {
+      'from': toJid.bare().toString(),
+      'to': from.toString(),
+      'id': id,
+      'type': 'result',
+    });
+    deliver(from, iq);
+  }
+
+  void _sendIqError(
+    JID toJid,
+    JID from,
+    String id,
+    String condition,
+    String etype,
+    void Function(JID, Element) deliver,
+  ) {
+    final iq = Element('iq', {
+      'from': toJid.toString(),
+      'to': from.toString(),
+      'id': id,
+      'type': 'error',
+    });
+    iq
+        .c('error', {'type': etype})
+        .c(condition, {'xmlns': nsStanzas});
+    deliver(from, iq);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+class _Room {
+  _Room(this.bareJid, this.config);
+  final String bareJid;
+  MucRoomConfig config;
+
+  final Map<String, _Occupant> byNick = {};
+  final Map<String, _Occupant> byFullJid = {};
+  final Map<String, String> affiliations = {};
+
+  String subject = '';
+  String? subjectFrom;
+  DateTime? subjectSetAt;
+
+  final List<_Archived> history = [];
+
+  void pushHistory({
+    required String nick,
+    String? body,
+    required String occupantId,
+  }) {
+    history.add(_Archived(
+      at: DateTime.now().toUtc(),
+      nick: nick,
+      body: body,
+      occupantId: occupantId,
+    ));
+    while (history.length > config.maxHistoryMessages) {
+      history.removeAt(0);
     }
   }
 }
 
-class _Room {
-  _Room(this.bareJid);
-  final String bareJid;
-  final Map<String, _Occupant> byNick = {};
-  final Map<String, _Occupant> byFullJid = {};
-}
-
 class _Occupant {
   _Occupant({required this.nick, required this.fullJid})
-    : occupantId = _genOccupantId();
+      : occupantId = _genOccupantId();
   final String nick;
   final JID fullJid;
-
-  /// XEP-0421 anonymous unique id; stable for this membership only.
   final String occupantId;
 
   static int _seq = 0;
@@ -299,4 +1092,17 @@ class _Occupant {
     final t = DateTime.now().microsecondsSinceEpoch;
     return 'oc-${t.toRadixString(16)}-${n.toRadixString(16)}';
   }
+}
+
+class _Archived {
+  _Archived({
+    required this.at,
+    required this.nick,
+    required this.body,
+    required this.occupantId,
+  });
+  final DateTime at;
+  final String nick;
+  final String? body;
+  final String occupantId;
 }
