@@ -151,6 +151,7 @@ class Server {
 
   /// `bare-JID-string → list of bound full-JID sessions`.
   final Map<String, List<ServerStream>> _sessions = {};
+  final Set<ServerStream> _allStreams = {};
 
   /// Last broadcast presence per session, keyed by full JID string.
   final Map<String, Element> _lastPresence = {};
@@ -302,7 +303,11 @@ class Server {
         });
       }
     });
-    stream.events.on('end', (_, [__]) => _terminateSession(stream));
+    stream.events.on('end', (_, [__]) {
+      _allStreams.remove(stream);
+      _terminateSession(stream);
+    });
+    _allStreams.add(stream);
     events.emit('connection', stream);
     return stream;
   }
@@ -2163,11 +2168,18 @@ class Server {
     final ss = _ss;
     _ss = null;
     if (ss != null) await ss.close();
-    final all = _sessions.values.expand((l) => l).toList();
+    // RFC 6120 §4.9.3.23: tell every live peer why we're disconnecting.
+    // Snapshot first because closeWithStreamError removes from _allStreams.
+    final live = _allStreams.toList();
+    _allStreams.clear();
     _sessions.clear();
     _lastPresence.clear();
-    for (final s in all) {
-      await s.close();
+    for (final s in live) {
+      try {
+        await s.closeWithStreamError('system-shutdown');
+      } catch (_) {
+        await s.close();
+      }
     }
   }
 }

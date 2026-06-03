@@ -67,3 +67,58 @@ class StanzaError extends XmppError {
   String toString() =>
       'StanzaError(${type ?? '?'}): $condition${text != null && text!.isNotEmpty ? ' - $text' : ''}';
 }
+
+/// RFC 6120 §8.3.2 stanza-error namespace.
+const String nsStanzasError = 'urn:ietf:params:xml:ns:xmpp-stanzas';
+
+/// RFC 6120 §4.9.3 stream-error namespace.
+const String nsStreamsError = 'urn:ietf:params:xml:ns:xmpp-streams';
+
+/// Build a `<stream:error>` element with [condition] (RFC 6120 §4.9.3),
+/// optionally with `<text xml:lang='en'>` and an application-specific
+/// child.
+Element streamErrorElement(
+  String condition, {
+  String? text,
+  Element? application,
+}) {
+  final err = Element('stream:error');
+  err.c(condition, {'xmlns': nsStreamsError});
+  if (text != null && text.isNotEmpty) {
+    err.c('text', {'xmlns': nsStreamsError, 'xml:lang': 'en'}).t(text);
+  }
+  if (application != null) err.appendChild(application);
+  return err;
+}
+
+/// Build the stanza-error reply (RFC 6120 §8.3) for [original]. Swaps
+/// `from`/`to`, sets `type='error'`, attaches `<error type=...>` with
+/// [condition] in the xmpp-stanzas namespace plus optional `<text/>`
+/// and application-specific child.
+///
+/// [type] is one of `auth`, `cancel`, `continue`, `modify`, `wait`.
+/// [from] overrides the reply `from` (defaults to original `to` or
+/// empty); useful when the server speaks on behalf of a domain or
+/// non-existent JID.
+Element stanzaErrorReply(
+  Element original,
+  String condition,
+  String type, {
+  String? text,
+  Element? application,
+  String? from,
+}) {
+  final reply = Element(original.name, {
+    'type': 'error',
+    if (original.attrs['id'] != null) 'id': original.attrs['id']!,
+    'from': from ?? original.attrs['to'] ?? '',
+    if (original.attrs['from'] != null) 'to': original.attrs['from']!,
+  });
+  final err = reply.c('error', {'type': type});
+  err.c(condition, {'xmlns': nsStanzasError});
+  if (text != null && text.isNotEmpty) {
+    err.c('text', {'xmlns': nsStanzasError, 'xml:lang': 'en'}).t(text);
+  }
+  if (application != null) err.appendChild(application);
+  return reply;
+}

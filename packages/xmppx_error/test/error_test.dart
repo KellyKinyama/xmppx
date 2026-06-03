@@ -36,4 +36,61 @@ void main() {
     expect(err.type, 'modify');
     expect(err.toString(), contains('modify'));
   });
+
+  group('builders', () {
+    test('streamErrorElement: condition + text in xmpp-streams ns', () {
+      final el = streamErrorElement(
+        'host-unknown',
+        text: 'no such host',
+      );
+      expect(el.name, 'stream:error');
+      final cond = el.childElements.first;
+      expect(cond.name, 'host-unknown');
+      expect(cond.attrs['xmlns'], nsStreamsError);
+      final text = el.getChild('text');
+      expect(text, isNotNull);
+      expect(text!.text, 'no such host');
+      expect(text.attrs['xmlns'], nsStreamsError);
+      expect(text.attrs['xml:lang'], 'en');
+    });
+
+    test('stanzaErrorReply: swaps from/to, sets type=error, error type', () {
+      final iq = Element('iq', {
+        'id': 'q1',
+        'type': 'get',
+        'from': 'alice@example.com/x',
+        'to': 'example.com',
+      });
+      final reply = stanzaErrorReply(
+        iq,
+        'service-unavailable',
+        'cancel',
+        text: 'no such feature',
+      );
+      expect(reply.name, 'iq');
+      expect(reply.attrs['type'], 'error');
+      expect(reply.attrs['id'], 'q1');
+      expect(reply.attrs['from'], 'example.com');
+      expect(reply.attrs['to'], 'alice@example.com/x');
+      final err = reply.getChild('error');
+      expect(err, isNotNull);
+      expect(err!.attrs['type'], 'cancel');
+      expect(err.getChild('service-unavailable')?.attrs['xmlns'],
+          nsStanzasError);
+      expect(err.getChild('text')?.text, 'no such feature');
+    });
+
+    test('stanzaErrorReply: from override beats original to', () {
+      final m = Element('message', {
+        'from': 'bob@example.com',
+        'to': 'mallory@evil.example',
+      });
+      final reply = stanzaErrorReply(
+        m, 'not-authorized', 'auth',
+        from: 'example.com',
+      );
+      expect(reply.attrs['from'], 'example.com');
+      expect(reply.attrs['to'], 'bob@example.com');
+    });
+  });
 }

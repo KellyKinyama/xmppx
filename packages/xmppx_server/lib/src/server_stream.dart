@@ -150,7 +150,17 @@ class ServerStream {
         .cast<List<int>>()
         .transform(const Utf8Decoder(allowMalformed: false))
         .listen(
-          (s) => _parser.write(s),
+          (s) {
+            try {
+              _parser.write(s);
+            } catch (e) {
+              // Parser.write may rethrow after invoking onError; we've
+              // already reacted via _onParserError so swallow here to
+              // keep the listen subscription alive long enough for the
+              // outbound `<stream:error>` write to flush.
+              _onParserError(e);
+            }
+          },
           onError: (Object e, StackTrace _) => events.emit('error', e),
           onDone: _onTransportDone,
         );
@@ -160,7 +170,7 @@ class ServerStream {
     _parser.onStart = _onClientHeader;
     _parser.onElement = _onClientElement;
     _parser.onEnd = _onClientEnd;
-    _parser.onError = (e) => events.emit('error', e);
+    _parser.onError = _onParserError;
   }
 
   void _resetParser() {
@@ -183,11 +193,8 @@ class ServerStream {
   // -- inbound -------------------------------------------------------------
 
   Future<void> _onClientHeader(Element clientRoot) async {
-    final to = clientRoot.attrs['to'];
-    if (to != null && to.isNotEmpty && to != domain) {
-      await _streamErrorAndClose('host-unknown');
-      return;
-    }
+    // Always emit our response `<stream:stream>` first so any error we
+    // raise has a properly opened stream context (RFC 6120 §4.9.1.1).
     final hdr = Element('stream:stream', {
       'from': domain,
       'id': stanzaId(12),
@@ -197,6 +204,21 @@ class ServerStream {
     });
     _outRoot = hdr;
     await _writeRaw("<?xml version='1.0'?>${hdr.openTag()}");
+
+    final to = clientRoot.attrs['to'];
+    if (to != null && to.isNotEmpty && to != domain) {
+      await _streamErrorAndClose('host-unknown');
+      return;
+    }
+    final version = clientRoot.attrs['version'];
+    if (version != null && version.isNotEmpty && version != '1.0') {
+      // RFC 6120 §4.7.5 / §4.9.3.26.
+      await _streamErrorAndClose(
+        'unsupported-version',
+        text: 'only RFC 6120 version 1.0 is supported',
+      );
+      return;
+    }
     if (_tlsContext != null && !transport.isSecure) {
       await _sendFeatures(_startTlsFeatures());
       _setState(ServerStreamState.awaitingStartTls);
@@ -811,11 +833,40 @@ class ServerStream {
     await _send(f);
   }
 
-  Future<void> _streamErrorAndClose(String condition) async {
+  Future<void> _streamErrorAndClose(
+    String condition, {
+    String? text,
+  }) async {
     final err = Element('stream:error');
     err.c(condition, {'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams'});
+    if (text != null && text.isNotEmpty) {
+      err
+          .c('text', {
+            'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams',
+            'xml:lang': 'en',
+          })
+          .t(text);
+    }
     await _send(err);
     await close();
+  }
+
+  bool _parserErrorReported = false;
+  void _onParserError(Object e) {
+    // Schedule the stream-error/close BEFORE emitting 'error', because
+    // Emitter.emit('error', ...) rethrows when there are no listeners
+    // (Node parity).
+    if (!_parserErrorReported &&
+        _state != ServerStreamState.closed &&
+        _state != ServerStreamState.closing) {
+      _parserErrorReported = true;
+      unawaited(_streamErrorAndClose('not-well-formed'));
+    }
+    try {
+      events.emit('error', e);
+    } catch (_) {
+      // No 'error' listener: rethrow would mask the stream-error path.
+    }
   }
 
   Future<void> _writeRaw(String s) async {
@@ -855,10 +906,27 @@ class ServerStream {
     } catch (_) {
       // ignore
     }
+    // Flush any pending writes (so the peer actually receives the
+    // closing tag and any preceding `<stream:error>`) and then destroy
+    // the socket via transport.close. endOutput alone leaves the read
+    // half open, which would prevent onDone (and the 'end' event that
+    // drives unavailable-broadcast on session close) from firing.
+    try {
+      await transport.endOutput();
+    } catch (_) {}
     try {
       await transport.close();
     } catch (_) {}
     await _bytesSub.cancel();
     _setState(ServerStreamState.closed);
   }
+
+  /// Send a `<stream:error>` with [condition] (e.g. `system-shutdown`)
+  /// and then close the stream. Public counterpart of the internal
+  /// `_streamErrorAndClose` used by Server-level shutdown.
+  Future<void> closeWithStreamError(
+    String condition, {
+    String? text,
+  }) =>
+      _streamErrorAndClose(condition, text: text);
 }
