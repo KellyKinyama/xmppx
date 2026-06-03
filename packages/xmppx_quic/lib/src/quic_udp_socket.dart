@@ -300,5 +300,8 @@ class XmppQuicServerConnection {
 
   XmppQuicStream get stream => XmppQuicStream(conn: conn, streamId: 0);
 
+  InternetAddress get remoteAddress => _peer.addr;
+  int get remotePort => _peer.port;
+
   void flush() => _drain(conn, _owner.socket, _peer.addr, _peer.port);
 }
