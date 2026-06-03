@@ -1,0 +1,5 @@
+/// XEP-0467 XMPP-over-QUIC transport for xmppx (C39a scaffold).
+library;
+
+export 'src/quic_pair.dart';
+export 'src/xmpp_quic_stream.dart';

@@ -1,0 +1,21 @@
+name: xmppx_quic
+description: >-
+  XEP-0467 XMPP-over-QUIC transport for xmppx. Wraps dart-quiche
+  (pure-Dart QUIC + TLS 1.3) to carry XMPP streams over a single QUIC
+  bidi stream with ALPN xmpp-client / xmpp-server. C39a in-process
+  scaffold; UDP integration lands in C39b.
+version: 0.0.1
+homepage: https://github.com/xmppx/xmppx
+repository: https://github.com/xmppx/xmppx
+publish_to: none
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  dart_quiche:
+    path: ../../../dart-quiche
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
