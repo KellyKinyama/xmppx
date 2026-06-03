@@ -1,0 +1,18 @@
+name: xmppx_reconnect
+description: Auto-reconnect supervisor for an xmppx_client Connection — port of @xmpp/reconnect.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_events: ^0.0.1
+  xmppx_client: ^0.0.1
+
+dev_dependencies:
+  test: ^1.25.0
+  xmppx_server: ^0.0.1
+  xmppx_jid: ^0.0.1

@@ -25,3 +25,4 @@ workspace:
   - packages/xmppx_websocket
   - packages/xmppx_bosh
   - packages/xmppx_s2s
+  - packages/xmppx_reconnect
