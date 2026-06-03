@@ -172,6 +172,13 @@ class _SqliteUserStore implements UserStore {
     final stored = r.first['fast_token'] as String?;
     return stored != null && stored == token;
   }
+
+  @override
+  String? lookupFastToken(String user) {
+    final r = _db.select('SELECT fast_token FROM users WHERE user = ?', [user]);
+    if (r.isEmpty) return null;
+    return r.first['fast_token'] as String?;
+  }
 }
 
 // -- roster ---------------------------------------------------------------

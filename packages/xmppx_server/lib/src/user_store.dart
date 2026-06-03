@@ -32,6 +32,11 @@ abstract class UserStore {
   /// reference impls keep the token until reissued.
   bool validateFastToken(String user, String token);
 
+  /// XEP-0484 FAST: return the currently issued token for [user], or
+  /// `null` if none. Required by HT-SHA-256-NONE which needs the raw
+  /// token to compute HMAC-SHA-256(token, "Initiator" | "Responder").
+  String? lookupFastToken(String user);
+
   /// In-memory store. [users] maps `user` (bare local part) → password.
   factory UserStore.inMemory(Map<String, String> users) =>
       _InMemoryUserStore(Map.of(users));
@@ -79,4 +84,7 @@ class _InMemoryUserStore implements UserStore {
     final stored = _fastTokens[user];
     return stored != null && stored == token;
   }
+
+  @override
+  String? lookupFastToken(String user) => _fastTokens[user];
 }

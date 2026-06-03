@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:test/test.dart';
 import 'package:xmppx_server/xmppx_server.dart';
 import 'package:xmppx_xml/xmppx_xml.dart';
@@ -53,8 +55,22 @@ Future<({Socket socket, StreamController<Element> sink})> _openRaw(
 String _plainIR(String user, String pass) =>
     base64.encode(utf8.encode('\u0000$user\u0000$pass'));
 
-String _fastIR(String user, String token) =>
-    base64.encode(utf8.encode('\u0000$user\u0000$token'));
+/// HT-SHA-256-NONE initial-response per draft-schmaus-kitten-sasl-ht:
+/// `username || 0x00 || HMAC-SHA-256(token, "Initiator")`.
+String _fastIR(String user, String token) {
+  final sig = Hmac(sha256, utf8.encode(token)).convert(utf8.encode('Initiator')).bytes;
+  final userBytes = utf8.encode(user);
+  final out = Uint8List(userBytes.length + 1 + sig.length)
+    ..setRange(0, userBytes.length, userBytes)
+    ..[userBytes.length] = 0
+    ..setRange(userBytes.length + 1, userBytes.length + 1 + sig.length, sig);
+  return base64.encode(out);
+}
+
+/// Expected `<additional-data/>` payload: HMAC-SHA-256(token, "Responder").
+String _expectedResponder(String token) => base64.encode(
+      Hmac(sha256, utf8.encode(token)).convert(utf8.encode('Responder')).bytes,
+    );
 
 void main() {
   group('XEP-0388 SASL2 + XEP-0386 Bind 2 + XEP-0484 FAST', () {
@@ -199,6 +215,7 @@ void main() {
           ok2.getChildText('authorization-identifier'),
           startsWith('alice@example.com/x.'),
         );
+        expect(ok2.getChildText('additional-data'), _expectedResponder(token));
       },
     );
 

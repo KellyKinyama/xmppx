@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:xmppx_connection/xmppx_connection.dart';
 import 'package:xmppx_connection_tcp/xmppx_connection_tcp.dart';
 import 'package:xmppx_events/xmppx_events.dart';
@@ -476,26 +478,29 @@ class ServerStream {
 
   // -- XEP-0388 SASL2 + XEP-0386 Bind 2 + XEP-0484 FAST -------------------
 
-  /// FAST HT-SHA-256-NONE is implemented as a token-equality stub here
-  /// (initial-response = base64('\0' + user + '\0' + token)). It mirrors
-  /// the PLAIN wire shape so the same SASL2 path can authenticate both
-  /// mechanisms; a real deployment would compute HMAC-SHA-256 over
-  /// channel-binding data per the XEP.
+  /// HT-SHA-256-NONE per draft-schmaus-kitten-sasl-ht:
+  /// initial-response = `username || 0x00 || HMAC-SHA-256(token, "Initiator")`
+  /// (32-byte signature; no channel-binding for the -NONE variant).
+  /// On success the server returns `<additional-data>` carrying
+  /// `BASE64(HMAC-SHA-256(token, "Responder"))` so the client can verify
+  /// mutual authentication.
   Future<void> _handleSasl2Authenticate(Element el) async {
     final mech = el.attrs['mechanism'];
     final irText = el.getChildText('initial-response')?.trim() ?? '';
-    String payload;
+    Uint8List rawIR;
     try {
-      payload = irText.isEmpty
-          ? ''
-          : utf8.decode(base64.decode(irText), allowMalformed: true);
+      rawIR = irText.isEmpty
+          ? Uint8List(0)
+          : Uint8List.fromList(base64.decode(irText));
     } catch (_) {
       await _sasl2Failure('incorrect-encoding');
       return;
     }
     String? user;
+    String? additionalData;
     switch (mech) {
       case 'PLAIN':
+        final payload = utf8.decode(rawIR, allowMalformed: true);
         final parts = payload.split('\u0000');
         if (parts.length != 3) {
           await _sasl2Failure('malformed-request');
@@ -511,16 +516,36 @@ class ServerStream {
         }
         user = parts[1];
       case 'HT-SHA-256-NONE':
-        final parts = payload.split('\u0000');
-        if (parts.length != 3) {
+        final nul = rawIR.indexOf(0);
+        if (nul <= 0 || rawIR.length - nul - 1 != 32) {
           await _sasl2Failure('malformed-request');
           return;
         }
-        if (!userStore.validateFastToken(parts[1], parts[2])) {
+        final candidateUser = utf8.decode(
+          rawIR.sublist(0, nul),
+          allowMalformed: true,
+        );
+        final clientSig = rawIR.sublist(nul + 1);
+        final token = userStore.lookupFastToken(candidateUser);
+        if (token == null) {
           await _sasl2Failure('not-authorized');
           return;
         }
-        user = parts[1];
+        final tokenBytes = utf8.encode(token);
+        final expected = Uint8List.fromList(
+          crypto.Hmac(crypto.sha256, tokenBytes)
+              .convert(utf8.encode('Initiator'))
+              .bytes,
+        );
+        if (!_constantTimeEquals(clientSig, expected)) {
+          await _sasl2Failure('not-authorized');
+          return;
+        }
+        final responder = crypto.Hmac(crypto.sha256, tokenBytes)
+            .convert(utf8.encode('Responder'))
+            .bytes;
+        additionalData = base64.encode(responder);
+        user = candidateUser;
       default:
         await _sasl2Failure('invalid-mechanism');
         return;
@@ -550,6 +575,9 @@ class ServerStream {
     }
 
     final success = Element('success', {'xmlns': _nsSasl2});
+    if (additionalData != null) {
+      success.c('additional-data').t(additionalData);
+    }
     success.c('authorization-identifier').t(jid.toString());
     if (bind2 != null) {
       success.c('bound', {'xmlns': _nsBind2});
@@ -568,6 +596,15 @@ class ServerStream {
 
     _setState(ServerStreamState.online);
     events.emit('online', jid);
+  }
+
+  static bool _constantTimeEquals(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
   }
 
   Future<void> _sasl2Failure(String condition) async {
