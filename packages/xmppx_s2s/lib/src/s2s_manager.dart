@@ -945,10 +945,11 @@ void _sendStreamError(Socket s, String condition, String text) {
   } catch (_) {}
 }
 
-/// One-shot verify-out: open a fresh socket to [peer], stream-up, send
-/// `<db:verify ...>KEY</db:verify>`, wait for the peer's
-/// `<db:verify type=valid|invalid/>` reply, close. Resolves `true` iff
-/// the peer reports `type='valid'`.
+/// One-shot verify-out: open a fresh socket to [peer], stream-up,
+/// opportunistically STARTTLS if the peer advertises it and we have a
+/// `clientContext`, then send `<db:verify ...>KEY</db:verify>` and wait
+/// for the peer's `<db:verify type=valid|invalid/>` reply. Resolves
+/// `true` iff the peer reports `type='valid'`.
 Future<bool> _verifyOut({
   required S2SPeer peer,
   required String localDomain,
@@ -970,46 +971,129 @@ Future<bool> _verifyOut({
   } catch (_) {
     return false;
   }
-  final parser = Parser();
-  parser.onError = (_) {};
-  parser.onStart = (root) {
-    final req =
-        '<db:verify xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
-        'id="$streamId">$key</db:verify>';
-    sock!.add(utf8.encode(req));
-  };
-  parser.onElement = (el) {
-    if (el.localName == 'verify' && el.getNS() == _nsDb) {
-      if (!completer.isCompleted) {
-        completer.complete(el.attrs['type'] == 'valid');
-      }
-    }
-  };
-  sock.listen(
-    (b) {
-      try {
-        parser.write(utf8.decode(b));
-      } catch (_) {}
-    },
-    onDone: () {
-      if (!completer.isCompleted) completer.complete(false);
-    },
-    onError: (_) {
-      if (!completer.isCompleted) completer.complete(false);
-    },
-    cancelOnError: false,
-  );
-  final hdr = '<?xml version="1.0"?><stream:stream '
+
+  String streamHeader() => '<?xml version="1.0"?><stream:stream '
       'xmlns="$_nsServer" xmlns:stream="$_nsStreams" '
       'xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
       'version="1.0">';
-  sock.add(utf8.encode(hdr));
+
+  bool tlsDone = peer.tls;
+  bool awaitingFeatures = !peer.tls && peer.clientContext != null;
+  bool sentVerify = false;
+  StreamSubscription<Uint8List>? sub;
+  Parser parser = Parser();
+  Timer? featuresTimer;
+
+  void sendVerify() {
+    if (sentVerify || completer.isCompleted) return;
+    sentVerify = true;
+    sock!.add(utf8.encode(
+      '<db:verify xmlns:db="$_nsDb" from="$localDomain" to="$remoteDomain" '
+      'id="$streamId">$key</db:verify>',
+    ));
+  }
+
+  void completeWith(bool v) {
+    if (!completer.isCompleted) completer.complete(v);
+  }
+
+  void attachListener(Socket s) {
+    sub = s.listen(
+      (b) {
+        try {
+          parser.write(utf8.decode(b));
+        } catch (_) {}
+      },
+      onDone: () => completeWith(false),
+      onError: (_) => completeWith(false),
+      cancelOnError: false,
+    );
+  }
+
+  Future<void> upgradeTls() async {
+    try {
+      final secure = await SecureSocket.secure(
+        sock!,
+        context: peer.clientContext,
+        onBadCertificate: peer.onBadCertificate,
+      );
+      sock = secure;
+      tlsDone = true;
+      // RFC 6120 §5.4.3.3: stream restart after STARTTLS.
+      parser = Parser();
+      parser.onError = (_) {};
+      parser.onStart = (_) {
+        sendVerify();
+      };
+      parser.onElement = (el) {
+        if (el.localName == 'verify' && el.getNS() == _nsDb) {
+          completeWith(el.attrs['type'] == 'valid');
+        }
+      };
+      attachListener(secure);
+      secure.add(utf8.encode(streamHeader()));
+    } catch (_) {
+      completeWith(false);
+    }
+  }
+
+  parser.onError = (_) {};
+  parser.onStart = (_) {
+    if (!awaitingFeatures) sendVerify();
+  };
+  parser.onElement = (el) {
+    if (awaitingFeatures && el.localName == 'features') {
+      featuresTimer?.cancel();
+      awaitingFeatures = false;
+      final hasTls = el.children.any(
+        (c) =>
+            c is Element && c.localName == 'starttls' && c.getNS() == _nsTls,
+      );
+      if (hasTls) {
+        sock!.add(utf8.encode('<starttls xmlns="$_nsTls"/>'));
+        return;
+      }
+      sendVerify();
+      return;
+    }
+    if (!tlsDone && el.localName == 'proceed' && el.getNS() == _nsTls) {
+      // Pause synchronously so TLS handshake bytes reach
+      // SecureSocket.secure (see C19 notes).
+      sub?.pause();
+      unawaited(upgradeTls());
+      return;
+    }
+    if (!tlsDone && el.localName == 'failure' && el.getNS() == _nsTls) {
+      completeWith(false);
+      return;
+    }
+    if (el.localName == 'verify' && el.getNS() == _nsDb) {
+      completeWith(el.attrs['type'] == 'valid');
+    }
+  };
+
+  attachListener(sock!);
+
+  if (awaitingFeatures) {
+    // Fall back to plain `<db:verify>` if peer is non-RFC and never
+    // sends `<stream:features>`.
+    featuresTimer = Timer(const Duration(seconds: 2), () {
+      if (awaitingFeatures && !sentVerify) {
+        awaitingFeatures = false;
+        sendVerify();
+      }
+    });
+  }
+
+  sock!.add(utf8.encode(streamHeader()));
+
   final ok = await completer.future;
+  featuresTimer?.cancel();
   try {
-    sock.add(utf8.encode('</stream:stream>'));
+    sock!.add(utf8.encode('</stream:stream>'));
   } catch (_) {}
   try {
-    await sock.close();
+    await sock!.close();
   } catch (_) {}
   return ok;
 }

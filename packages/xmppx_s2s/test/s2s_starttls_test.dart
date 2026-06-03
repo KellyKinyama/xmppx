@@ -182,5 +182,109 @@ void main() {
       expect(transcript, contains('<required/>'));
       expect(transcript, contains('policy-violation'));
     });
+
+    test('verify-out negotiates STARTTLS against requireEncryption peer',
+        () async {
+      final certDir = _findCerts();
+      if (certDir == null) fail('s2s certs missing');
+
+      SecurityContext serverCtx(String d) => SecurityContext()
+        ..useCertificateChain('${certDir.path}/$d.cert.pem')
+        ..usePrivateKey('${certDir.path}/$d.key.pem');
+
+      SecurityContext clientCtx() => SecurityContext()
+        ..setTrustedCertificates('${certDir.path}/a.example.cert.pem')
+        ..setTrustedCertificates('${certDir.path}/b.example.cert.pem');
+
+      bool acceptSelfSigned(X509Certificate _) => true;
+
+      final srvA = Server(
+        domain: 'a.example',
+        userStore: UserStore.inMemory({'alice': 'p'}),
+      );
+      final srvB = Server(
+        domain: 'b.example',
+        userStore: UserStore.inMemory({'bob': 'p'}),
+      );
+      await srvA.listen(host: '127.0.0.1', port: 0);
+      await srvB.listen(host: '127.0.0.1', port: 0);
+
+      // Both sides REQUIRE encryption for inbound dialback. B's
+      // verify-out back to A must therefore negotiate STARTTLS before
+      // sending <db:verify>, else A rejects it with policy-violation
+      // and federation breaks.
+      final s2sA = S2SManager(
+        server: srvA,
+        secret: 'sa',
+        serverTlsContext: serverCtx('a.example'),
+        requireEncryption: true,
+      );
+      final s2sB = S2SManager(
+        server: srvB,
+        secret: 'sb',
+        serverTlsContext: serverCtx('b.example'),
+        requireEncryption: true,
+      );
+      final aPort = await s2sA.listen(host: '127.0.0.1', port: 0);
+      final bPort = await s2sB.listen(host: '127.0.0.1', port: 0);
+
+      s2sA.registerPeer(S2SPeer(
+        'b.example',
+        '127.0.0.1',
+        bPort,
+        clientContext: clientCtx(),
+        onBadCertificate: acceptSelfSigned,
+      ));
+      s2sB.registerPeer(S2SPeer(
+        'a.example',
+        '127.0.0.1',
+        aPort,
+        clientContext: clientCtx(),
+        onBadCertificate: acceptSelfSigned,
+      ));
+
+      addTearDown(() async {
+        await s2sA.close();
+        await s2sB.close();
+        await srvA.close();
+        await srvB.close();
+      });
+
+      final bob = await Client.tcp(host: '127.0.0.1', port: srvB.port);
+      addTearDown(
+        () => bob.stop(timeout: const Duration(milliseconds: 500)),
+      );
+      final got = Completer<Element>();
+      bob.connection.events.on('element', (Object? e, [Object? _]) {
+        if (e is Element &&
+            e.name == 'message' &&
+            e.getChild('body')?.text == 'verify-tls' &&
+            !got.isCompleted) {
+          got.complete(e);
+        }
+      });
+      await bob.start(jid: JID('bob', 'b.example'), password: 'p');
+
+      final alice = await Client.tcp(host: '127.0.0.1', port: srvA.port);
+      addTearDown(
+        () => alice.stop(timeout: const Duration(milliseconds: 500)),
+      );
+      await alice.start(jid: JID('alice', 'a.example'), password: 'p');
+      await alice.send(
+        Element('message', {
+          'to': 'bob@b.example',
+          'type': 'chat',
+          'id': 'vt-1',
+        })..appendChild(Element('body')..t('verify-tls')),
+      );
+
+      final received = await got.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => throw StateError(
+            'bob never got the message — verify-out STARTTLS failed'),
+      );
+      expect(received.attrs['from'], startsWith('alice@a.example'));
+      expect(received.getChild('body')?.text, 'verify-tls');
+    });
   });
 }
