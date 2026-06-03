@@ -11,6 +11,7 @@ import 'package:xmppx_client/xmppx_client.dart';
 import 'package:xmppx_connection/xmppx_connection.dart';
 import 'package:xmppx_jid/xmppx_jid.dart';
 
+import 'discover.dart';
 import 'quic_transport.dart';
 import 'quic_udp_socket.dart';
 
@@ -58,5 +59,28 @@ abstract final class XmppQuicClient {
       await c.stop(timeout: const Duration(milliseconds: 500));
       rethrow;
     }
+  }
+
+  /// XEP-0156 discovery: look up the QUIC endpoint advertised for
+  /// [domain] via `/.well-known/host-meta.json`, then dial it. Returns
+  /// the resolved endpoint and the connected (but not authenticated)
+  /// `Client`. Throws `StateError` if no quic link is advertised.
+  static Future<({QuicEndpoint endpoint, Client client})> discoverAndConnect(
+    String domain, {
+    String? resource,
+  }) async {
+    final ep = await discoverQuicEndpoint(domain);
+    if (ep == null) {
+      throw StateError(
+        'no urn:xmpp:alt-connections:quic link advertised for $domain',
+      );
+    }
+    final c = await connect(
+      host: ep.host,
+      port: ep.port,
+      sniHostname: domain,
+      resource: resource,
+    );
+    return (endpoint: ep, client: c);
   }
 }
