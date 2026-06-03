@@ -1,39 +1,45 @@
 // Copyright (C) 2026 xmppx contributors. SPDX-License-Identifier: ISC.
 //
-// C39b: real UDP socket transport for XMPP-over-QUIC (XEP-0467).
-// Runs a 1:1 client/server pair over `RawDatagramSocket` on loopback
-// (single peer per socket — multi-peer demux is C39c).
+// XMPP-over-QUIC (XEP-0467) UDP socket transport.
+// C39b: real UDP transport on loopback.
+// C39c: server demuxes multiple peers by destination connection ID.
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:dart_quiche/dart_quiche.dart';
+import 'package:dart_quiche/dart_quiche.dart' hide Stream;
 // ignore: implementation_imports
 import 'package:dart_quiche/src/handshake_keys.dart';
 
 import 'xmpp_quic_stream.dart';
 
-/// Initial DCID picked by the client (RFC 9000 §17.2.5.1: opaque).
-final Uint8List _kClientDcid = Uint8List.fromList(const [
-  0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, //
-]);
+final Random _rng = Random.secure();
 
-final Uint8List _kClientScid = Uint8List.fromList(const [
-  0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, //
-]);
+Uint8List _randomCid([int len = 8]) {
+  final b = Uint8List(len);
+  for (var i = 0; i < len; i++) {
+    b[i] = _rng.nextInt(256);
+  }
+  return b;
+}
 
-final Uint8List _kServerScid = Uint8List.fromList(const [
-  0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, //
-]);
+String _hex(Uint8List b) {
+  final sb = StringBuffer();
+  for (final x in b) {
+    sb.write(x.toRadixString(16).padLeft(2, '0'));
+  }
+  return sb.toString();
+}
 
 void _drain(Connection conn, RawDatagramSocket sock, InternetAddress addr,
     int port) {
-  // Send each epoch as its own UDP datagram. We do NOT use
-  // `Connection.sendNext()` because it coalesces multiple epochs into
-  // one datagram per RFC 9000 §12.2, but `Connection.recv` currently
-  // processes only the first packet of an inbound buffer — coalescing
-  // on this side would silently drop the Handshake packet on the peer.
+  // Per-epoch drain. We do NOT use `Connection.sendNext()` because it
+  // coalesces multiple epochs into one datagram per RFC 9000 §12.2, but
+  // `Connection.recv` currently processes only the first packet of an
+  // inbound buffer — coalescing on this side would silently drop the
+  // Handshake packet on the peer.
   const epochs = [Epoch.initial, Epoch.handshake, Epoch.application];
   var sent = true;
   while (sent) {
@@ -64,11 +70,8 @@ class XmppQuicClientSocket {
   final InternetAddress remoteAddress;
   final int remotePort;
 
-  /// Bidi stream id 0 carries the XMPP `<stream:stream>` per XEP-0467 §3.2.
   XmppQuicStream get stream => XmppQuicStream(conn: conn, streamId: 0);
 
-  /// Open a QUIC connection to [host]:[port], negotiate [alpn], and
-  /// return once the TLS 1.3 handshake has completed.
   static Future<XmppQuicClientSocket> connect(
     String host,
     int port, {
@@ -83,12 +86,14 @@ class XmppQuicClientSocket {
 
     final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
 
+    final dcid = _randomCid();
+    final scid = _randomCid();
     final conn = Connection(
-      localCid: _kClientScid,
+      localCid: scid,
       isServer: false,
-      peerCid: _kClientDcid,
+      peerCid: dcid,
     )..spaces.installInitialKeys(
-        cid: _kClientDcid,
+        cid: dcid,
         version: protocolVersionV1,
         isServer: false,
       );
@@ -115,7 +120,6 @@ class XmppQuicClientSocket {
       }
     });
 
-    // Kick off the handshake.
     driver.start();
     _drain(conn, sock, remote, port);
 
@@ -129,7 +133,6 @@ class XmppQuicClientSocket {
     );
   }
 
-  /// Push any app data queued via [stream]`.writeBytes` onto the wire.
   void flush() => _drain(conn, socket, remoteAddress, remotePort);
 
   Future<void> close() async {
@@ -139,8 +142,24 @@ class XmppQuicClientSocket {
   }
 }
 
-/// Single-peer XMPP-over-QUIC server. C39b accepts exactly one client
-/// per socket; C39c will demux by destination CID.
+class _PeerState {
+  _PeerState({
+    required this.conn,
+    required this.driver,
+    required this.serverScid,
+    required this.addr,
+    required this.port,
+  });
+  final Connection conn;
+  final TlsServerDriver driver;
+  final Uint8List serverScid;
+  InternetAddress addr;
+  int port;
+  bool announced = false;
+}
+
+/// XMPP-over-QUIC server. Demuxes multiple concurrent peers by the
+/// initial destination CID the client picked (RFC 9000 §17.2.5.1).
 class XmppQuicServerSocket {
   XmppQuicServerSocket._({
     required this.socket,
@@ -152,14 +171,18 @@ class XmppQuicServerSocket {
   final String alpn;
   final dynamic serverCert;
 
-  /// Resolves once the first peer completes the handshake.
-  Future<XmppQuicServerConnection> get firstPeer => _firstPeer.future;
-  final Completer<XmppQuicServerConnection> _firstPeer = Completer();
+  Stream<XmppQuicServerConnection> get incoming => _incoming.stream;
+  final StreamController<XmppQuicServerConnection> _incoming =
+      StreamController.broadcast();
 
-  Connection? _conn;
-  TlsServerDriver? _driver;
-  InternetAddress? _peerAddr;
-  int? _peerPort;
+  /// Resolves to the first accepted peer (handshake complete).
+  Future<XmppQuicServerConnection> get firstPeer =>
+      incoming.first.timeout(const Duration(seconds: 5));
+
+  // DCID-keyed peer table. We store entries under BOTH the client's
+  // initial DCID (used in Initial packets) AND the server's chosen SCID
+  // (used in all subsequent packets once the client switches DCID).
+  final Map<String, _PeerState> _peers = {};
 
   static Future<XmppQuicServerSocket> bind(
     InternetAddress address,
@@ -184,74 +207,98 @@ class XmppQuicServerSocket {
     final dg = socket.receive();
     if (dg == null) return;
     try {
-      if (_conn == null) {
-        // First datagram: spin up the server-side connection.
-        final conn = Connection(localCid: _kServerScid, isServer: true)
+      final dcid = _peekDcid(dg.data);
+      if (dcid == null) return;
+      final key = _hex(dcid);
+
+      var peer = _peers[key];
+      if (peer == null) {
+        // New peer — only valid on Initial (long header). Drop stray
+        // shorts that don't match a known CID.
+        if ((dg.data[0] & 0x80) == 0) return;
+        final serverScid = _randomCid();
+        final conn = Connection(localCid: serverScid, isServer: true)
           ..spaces.installInitialKeys(
-            cid: _kClientDcid,
+            cid: dcid,
             version: protocolVersionV1,
             isServer: true,
           );
         final driver = TlsServerDriver(
           conn: conn,
           serverCert: serverCert,
-          originalDcid: _kClientDcid,
+          originalDcid: dcid,
           alpn: alpn,
         );
+        peer = _PeerState(
+          conn: conn,
+          driver: driver,
+          serverScid: serverScid,
+          addr: dg.address,
+          port: dg.port,
+        );
+        _peers[key] = peer;
+        _peers[_hex(serverScid)] = peer;
+
         final rx = conn.recv(dg.data);
         if (rx.sourceCid != null) {
           conn.peerCid = rx.sourceCid!.bytes;
         }
-        while (driver.poll()) {}
-        _conn = conn;
-        _driver = driver;
-        _peerAddr = dg.address;
-        _peerPort = dg.port;
-        _drain(conn, socket, _peerAddr!, _peerPort!);
-        if (driver.handshakeComplete && !_firstPeer.isCompleted) {
-          _firstPeer.complete(
-            XmppQuicServerConnection._(this, conn, driver),
-          );
-        }
-        return;
+      } else {
+        peer.addr = dg.address;
+        peer.port = dg.port;
+        peer.conn.recv(dg.data);
       }
 
-      _conn!.recv(dg.data);
-      while (_driver!.poll()) {}
-      _drain(_conn!, socket, _peerAddr!, _peerPort!);
-      if (_driver!.handshakeComplete && !_firstPeer.isCompleted) {
-        _firstPeer.complete(
-          XmppQuicServerConnection._(this, _conn!, _driver!),
-        );
+      while (peer.driver.poll()) {}
+      _drain(peer.conn, socket, peer.addr, peer.port);
+      if (peer.driver.handshakeComplete && !peer.announced) {
+        peer.announced = true;
+        _incoming.add(XmppQuicServerConnection._(this, peer));
       }
     } catch (e, st) {
-      if (!_firstPeer.isCompleted) _firstPeer.completeError(e, st);
+      if (!_incoming.isClosed) _incoming.addError(e, st);
     }
   }
 
-  Future<void> close() async {
-    _conn?.closeApplication(appErrorCode: 0, reason: 'bye');
-    if (_conn != null && _peerAddr != null && _peerPort != null) {
-      _drain(_conn!, socket, _peerAddr!, _peerPort!);
+  /// Decode the destination CID from a QUIC packet header.
+  /// Long-header (bit 7 = 1): byte0 | version(4) | dcid_len(1) | dcid | ...
+  /// Short-header (bit 7 = 0): byte0 | dcid (length implicit — we issue
+  /// 8-byte SCIDs).
+  Uint8List? _peekDcid(Uint8List data) {
+    if (data.isEmpty) return null;
+    final first = data[0];
+    if ((first & 0x80) != 0) {
+      if (data.length < 6) return null;
+      final dcidLen = data[5];
+      if (data.length < 6 + dcidLen) return null;
+      return Uint8List.sublistView(data, 6, 6 + dcidLen);
     }
+    const len = 8;
+    if (data.length < 1 + len) return null;
+    return Uint8List.sublistView(data, 1, 1 + len);
+  }
+
+  Future<void> close() async {
+    final unique = <_PeerState>{..._peers.values};
+    for (final peer in unique) {
+      peer.conn.closeApplication(appErrorCode: 0, reason: 'bye');
+      _drain(peer.conn, socket, peer.addr, peer.port);
+    }
+    await _incoming.close();
     socket.close();
   }
 }
 
 /// Server-side view of a single accepted peer.
 class XmppQuicServerConnection {
-  XmppQuicServerConnection._(this._owner, this.conn, this.driver);
+  XmppQuicServerConnection._(this._owner, this._peer);
   final XmppQuicServerSocket _owner;
-  final Connection conn;
-  final TlsServerDriver driver;
+  final _PeerState _peer;
 
-  /// Server-side bidi stream id 0 (mirror of the client's stream 0).
+  Connection get conn => _peer.conn;
+  TlsServerDriver get driver => _peer.driver;
+
   XmppQuicStream get stream => XmppQuicStream(conn: conn, streamId: 0);
 
-  void flush() => _drain(
-        conn,
-        _owner.socket,
-        _owner._peerAddr!,
-        _owner._peerPort!,
-      );
+  void flush() => _drain(conn, _owner.socket, _peer.addr, _peer.port);
 }

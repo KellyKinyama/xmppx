@@ -75,6 +75,47 @@ void main() {
           .timeout(const Duration(seconds: 5));
       expect(utf8.decode(clientGot), reply);
     });
+
+    test('server demuxes two concurrent peers by DCID (C39c)', () async {
+      final server = await XmppQuicServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(server.close);
+
+      final peers = <XmppQuicServerConnection>[];
+      final sub = server.incoming.listen(peers.add);
+      addTearDown(sub.cancel);
+
+      final c1 = await XmppQuicClientSocket.connect('127.0.0.1', server.port);
+      addTearDown(c1.close);
+      final c2 = await XmppQuicClientSocket.connect('127.0.0.1', server.port);
+      addTearDown(c2.close);
+
+      // Wait for both to be announced server-side.
+      for (var i = 0; i < 200 && peers.length < 2; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(peers.length, 2, reason: 'server should accept both peers');
+      expect(c1.driver.handshakeComplete, isTrue);
+      expect(c2.driver.handshakeComplete, isTrue);
+
+      // Cross-check independence: send distinct payloads on each client.
+      const m1 = '<stream:stream id="A"/>';
+      const m2 = '<stream:stream id="B"/>';
+      c1.stream.writeBytes(utf8.encode(m1));
+      c1.flush();
+      c2.stream.writeBytes(utf8.encode(m2));
+      c2.flush();
+
+      final got1 = utf8.decode(
+          await _readWhenReady(peers[0].stream)
+              .timeout(const Duration(seconds: 5)));
+      final got2 = utf8.decode(
+          await _readWhenReady(peers[1].stream)
+              .timeout(const Duration(seconds: 5)));
+      expect({got1, got2}, {m1, m2});
+    });
   });
 }
 
