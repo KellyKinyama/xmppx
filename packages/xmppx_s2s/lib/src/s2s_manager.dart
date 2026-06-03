@@ -15,11 +15,27 @@ const String _nsStanzas = 'urn:ietf:params:xml:ns:xmpp-stanzas';
 
 /// A peer the local server knows how to dial out to. In real deployments
 /// the host/port come from DNS SRV lookups; this MVP keeps a static map.
+///
+/// Set [tls] to use XEP-0368 "direct TLS" for the outbound dial:
+/// `SecureSocket.connect` instead of plain `Socket.connect`. [clientContext]
+/// optionally supplies a [SecurityContext] (e.g. with our own cert chain
+/// for SASL EXTERNAL); [onBadCertificate] accepts a self-signed peer in
+/// test environments.
 class S2SPeer {
-  S2SPeer(this.domain, this.host, this.port);
+  S2SPeer(
+    this.domain,
+    this.host,
+    this.port, {
+    this.tls = false,
+    this.clientContext,
+    this.onBadCertificate,
+  });
   final String domain;
   final String host;
   final int port;
+  final bool tls;
+  final SecurityContext? clientContext;
+  final bool Function(X509Certificate)? onBadCertificate;
 }
 
 /// XEP-0220 Server Dialback federation manager.
@@ -56,6 +72,7 @@ class S2SManager {
   final Map<String, _Outgoing> _outgoing = {};
   final Set<_Incoming> _incoming = {};
   ServerSocket? _listener;
+  SecureServerSocket? _secureListener;
 
   /// Register a known peer endpoint. Required before any local user
   /// sends a stanza to a JID at that peer's domain, and before any
@@ -66,7 +83,32 @@ class S2SManager {
   }
 
   /// Bind the inbound s2s listener. Returns the bound port.
-  Future<int> listen({String host = '0.0.0.0', int port = 0}) async {
+  ///
+  /// If [tlsContext] is non-null the listener is a `SecureServerSocket`
+  /// (XEP-0368 direct TLS for s2s) using [tlsContext] for the server
+  /// certificate; clients connect via [SecureSocket.connect].
+  /// [requestClientCertificate] / [requireClientCertificate] map to
+  /// the same `SecureServerSocket.bind` flags so the peer can present a
+  /// client cert for SASL EXTERNAL.
+  Future<int> listen({
+    String host = '0.0.0.0',
+    int port = 0,
+    SecurityContext? tlsContext,
+    bool requestClientCertificate = false,
+    bool requireClientCertificate = false,
+  }) async {
+    if (tlsContext != null) {
+      final s = await SecureServerSocket.bind(
+        host,
+        port,
+        tlsContext,
+        requestClientCertificate: requestClientCertificate,
+        requireClientCertificate: requireClientCertificate,
+      );
+      _secureListener = s;
+      s.listen(_onAccept);
+      return s.port;
+    }
     final s = await ServerSocket.bind(host, port);
     _listener = s;
     s.listen(_onAccept);
@@ -76,6 +118,8 @@ class S2SManager {
   Future<void> close() async {
     await _listener?.close();
     _listener = null;
+    await _secureListener?.close();
+    _secureListener = null;
     for (final c in _outgoing.values.toList()) {
       await c.close();
     }
@@ -179,7 +223,14 @@ class _Outgoing {
   void start() {
     () async {
       try {
-        final s = await Socket.connect(peer.host, peer.port);
+        final Socket s = peer.tls
+            ? await SecureSocket.connect(
+                peer.host,
+                peer.port,
+                context: peer.clientContext,
+                onBadCertificate: peer.onBadCertificate,
+              )
+            : await Socket.connect(peer.host, peer.port);
         _socket = s;
         _parser.onStart = _onStart;
         _parser.onElement = _onElement;
@@ -460,7 +511,14 @@ Future<bool> _verifyOut({
   final completer = Completer<bool>();
   Socket? sock;
   try {
-    sock = await Socket.connect(peer.host, peer.port);
+    sock = peer.tls
+        ? await SecureSocket.connect(
+            peer.host,
+            peer.port,
+            context: peer.clientContext,
+            onBadCertificate: peer.onBadCertificate,
+          )
+        : await Socket.connect(peer.host, peer.port);
   } catch (_) {
     return false;
   }

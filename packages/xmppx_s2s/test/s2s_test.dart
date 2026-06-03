@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:test/test.dart';
 
@@ -10,6 +11,18 @@ import 'package:xmppx_jid/xmppx_jid.dart' show JID;
 import 'package:xmppx_s2s/xmppx_s2s.dart';
 import 'package:xmppx_server/xmppx_server.dart';
 import 'package:xmppx_xml/xmppx_xml.dart';
+
+Directory? _findCerts() {
+  for (final p in const [
+    'test/certs',
+    'packages/xmppx_s2s/test/certs',
+    '../xmppx_s2s/test/certs',
+  ]) {
+    final d = Directory(p);
+    if (d.existsSync()) return d;
+  }
+  return null;
+}
 
 void main() {
   group('dialback key', () {
@@ -239,5 +252,86 @@ void main() {
         await realA.close();
       },
     );
+  });
+
+  group('s2s direct-TLS transport (XEP-0368)', () {
+    test('federation works with both endpoints behind SecureServerSocket',
+        () async {
+      final certDir = _findCerts();
+      if (certDir == null) fail('s2s certs missing');
+
+      SecurityContext ctxFor(String d) => SecurityContext()
+        ..useCertificateChain('${certDir.path}/$d.cert.pem')
+        ..usePrivateKey('${certDir.path}/$d.key.pem');
+
+      final srvA = Server(
+        domain: 'a.example',
+        userStore: UserStore.inMemory({'alice': 'p'}),
+      );
+      final srvB = Server(
+        domain: 'b.example',
+        userStore: UserStore.inMemory({'bob': 'p'}),
+      );
+      await srvA.listen(host: '127.0.0.1', port: 0);
+      await srvB.listen(host: '127.0.0.1', port: 0);
+
+      final s2sA = S2SManager(server: srvA, secret: 'secret-a-tls');
+      final s2sB = S2SManager(server: srvB, secret: 'secret-b-tls');
+      final aPort = await s2sA.listen(
+        host: '127.0.0.1',
+        port: 0,
+        tlsContext: ctxFor('a.example'),
+      );
+      final bPort = await s2sB.listen(
+        host: '127.0.0.1',
+        port: 0,
+        tlsContext: ctxFor('b.example'),
+      );
+
+      s2sA.registerPeer(S2SPeer(
+        'b.example', '127.0.0.1', bPort,
+        tls: true,
+        onBadCertificate: (_) => true,
+      ));
+      s2sB.registerPeer(S2SPeer(
+        'a.example', '127.0.0.1', aPort,
+        tls: true,
+        onBadCertificate: (_) => true,
+      ));
+
+      final bob = await Client.tcp(host: '127.0.0.1', port: srvB.port);
+      final got = Completer<Element>();
+      bob.connection.events.on('element', (Object? e, [Object? _]) {
+        if (e is Element &&
+            e.name == 'message' &&
+            e.getChild('body')?.text == 'hello over tls' &&
+            !got.isCompleted) {
+          got.complete(e);
+        }
+      });
+      await bob.start(jid: JID('bob', 'b.example'), password: 'p');
+
+      final alice = await Client.tcp(host: '127.0.0.1', port: srvA.port);
+      await alice.start(jid: JID('alice', 'a.example'), password: 'p');
+      await alice.send(Element('message', {
+        'to': 'bob@b.example',
+        'type': 'chat',
+        'id': 'm-tls-1',
+      })..appendChild(Element('body')..t('hello over tls')));
+
+      final received = await got.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => throw StateError('bob never got the tls message'),
+      );
+      expect(received.attrs['from'], startsWith('alice@a.example'));
+      expect(received.getChild('body')?.text, 'hello over tls');
+
+      await alice.stop();
+      await bob.stop();
+      await s2sA.close();
+      await s2sB.close();
+      await srvA.close();
+      await srvB.close();
+    });
   });
 }
