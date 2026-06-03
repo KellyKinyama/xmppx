@@ -448,7 +448,23 @@ class Server {
     );
     stream.events.on('online', (Object? j, [Object? _]) {
       if (j is JID) {
-        _sessions.putIfAbsent(j.bare().toString(), () => []).add(stream);
+        // RFC 6120 §7.7.2.2: resource conflict — replace older session.
+        // If another stream is already bound to the SAME full JID, kick
+        // it with <stream:error><conflict/></stream:error>. Its 'end'
+        // event fires `_terminateSession` which removes it from
+        // `_sessions`, so the new stream then registers cleanly.
+        final bareKey = j.bare().toString();
+        final jidStr = j.toString();
+        final existing = _sessions[bareKey];
+        if (existing != null) {
+          for (final s in existing.toList()) {
+            if (identical(s, stream)) continue;
+            if (s.boundJid?.toString() == jidStr) {
+              unawaited(s.closeWithStreamError('conflict'));
+            }
+          }
+        }
+        _sessions.putIfAbsent(bareKey, () => []).add(stream);
         events.emit('session', stream);
       }
     });
