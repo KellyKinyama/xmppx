@@ -2,3 +2,6 @@
 .packages
 pubspec.lock
 build/
+
+# Local-only publish runbook
+PUBLISHING.md
