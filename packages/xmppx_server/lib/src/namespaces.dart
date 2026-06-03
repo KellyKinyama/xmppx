@@ -16,6 +16,7 @@ const String nsPubsubOwner = 'http://jabber.org/protocol/pubsub#owner';
 const String nsPing = 'urn:xmpp:ping';
 const String nsDiscoInfo = 'http://jabber.org/protocol/disco#info';
 const String nsDiscoItems = 'http://jabber.org/protocol/disco#items';
+const String nsCaps = 'http://jabber.org/protocol/caps';
 const String nsRoster = 'jabber:iq:roster';
 const String nsVCard = 'vcard-temp';
 const String nsLast = 'jabber:iq:last';
