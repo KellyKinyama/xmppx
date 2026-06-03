@@ -12,6 +12,7 @@ import 'package:xmppx_xml/xmppx_xml.dart';
 
 import 'namespaces.dart';
 import 'block_store.dart';
+import 'entity_caps.dart';
 import 'message_archive.dart';
 import 'muc_service.dart';
 import 'offline_store.dart';
@@ -82,6 +83,7 @@ class Server {
     String identityName = 'xmppx',
     String identityCategory = 'server',
     String identityType = 'im',
+    String capsNode = 'https://github.com/xmppx/xmppx',
     String softwareName = 'xmppx',
     String softwareVersion = '0.1.0',
     String? softwareOs,
@@ -103,6 +105,7 @@ class Server {
        _identityName = identityName,
        _identityCategory = identityCategory,
        _identityType = identityType,
+       _capsNode = capsNode,
        _softwareName = softwareName,
        _softwareVersion = softwareVersion,
        _softwareOs = softwareOs ?? Platform.operatingSystem,
@@ -130,6 +133,7 @@ class Server {
   final String _identityName;
   final String _identityCategory;
   final String _identityType;
+  final String _capsNode;
   final String _softwareName;
   final String _softwareVersion;
   final String _softwareOs;
@@ -232,6 +236,24 @@ class Server {
     '$nsPubsub#persistent-items',
     if (inBandRegistration) nsRegister,
   ];
+
+  /// XEP-0115 entity capabilities for this server: SHA-1 verification
+  /// hash over our identity + [discoFeatures]. Stable for the server's
+  /// lifetime (computed lazily on first access). Stamp on outgoing
+  /// presence as `<c xmlns=nsCaps hash='sha-1' node=node ver=ver/>`.
+  late final ({String hash, String ver, String node}) caps = (() {
+    final r = entityCapsHash(
+      identities: [
+        CapsIdentity(
+          category: _identityCategory,
+          type: _identityType,
+          name: _identityName,
+        ),
+      ],
+      features: discoFeatures,
+    );
+    return (hash: r.hash, ver: r.ver, node: _capsNode);
+  })();
 
   Iterable<ServerStream> get sessions sync* {
     for (final list in _sessions.values) {
@@ -759,7 +781,12 @@ class Server {
 
     final discoQ = iq.getChild('query', nsDiscoInfo);
     if (discoQ != null && type == 'get') {
-      _replyDiscoInfo(from, id);
+      _replyDiscoInfo(
+        from,
+        id,
+        node: discoQ.attrs['node'],
+        original: iq,
+      );
       return;
     }
 
@@ -978,14 +1005,26 @@ class Server {
     }
   }
 
-  void _replyDiscoInfo(JID to, String id) {
+  void _replyDiscoInfo(JID to, String id, {String? node, Element? original}) {
+    // XEP-0115: if the query carries a node='${capsNode}#${ver}' attr,
+    // only answer when it matches our current caps; echo node= back.
+    // Any other node value is unknown -> item-not-found per XEP-0030.
+    if (node != null && node != '${caps.node}#${caps.ver}') {
+      if (original != null) {
+        _replyIqError(to, id, 'item-not-found', 'cancel');
+      }
+      return;
+    }
     final iq = Element('iq', {
       'type': 'result',
       'id': id,
       'from': domain,
       'to': to.toString(),
     });
-    final q = iq.c('query', {'xmlns': nsDiscoInfo});
+    final q = iq.c('query', {
+      'xmlns': nsDiscoInfo,
+      if (node != null) 'node': node,
+    });
     q.c('identity', {
       'category': _identityCategory,
       'type': _identityType,
