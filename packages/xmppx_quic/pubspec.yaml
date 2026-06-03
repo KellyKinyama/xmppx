@@ -21,6 +21,7 @@ dependencies:
   xmppx_client: any
   xmppx_jid: any
   xmppx_server: any
+  xmppx_xml: any
 
 dev_dependencies:
   test: ^1.25.0
