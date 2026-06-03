@@ -1,10 +1,17 @@
 name: xmppx_events
-description: Small event-emitter + Future helpers (port of @xmpp/events).
+description: >-
+  Tiny event emitter with arity-fallback dispatch plus timeout and
+  delay Future helpers — port of @xmpp/events for the xmppx stack.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
+
 resolution: workspace
+
 environment:
   sdk: ^3.6.0
+
 dev_dependencies:
   test: ^1.25.0
   lints: ^5.0.0

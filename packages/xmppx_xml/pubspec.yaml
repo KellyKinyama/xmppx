@@ -1,7 +1,11 @@
 name: xmppx_xml
-description: Streaming XML primitives for XMPP (Element + SAX parser).
+description: >-
+  Streaming XML primitives for XMPP — ltx-shaped Element tree plus a
+  chunked SAX parser that handles cross-chunk token boundaries.
 version: 0.0.1
-publish_to: none
+repository: https://github.com/xmppx/xmppx
+homepage: https://github.com/xmppx/xmppx
+issue_tracker: https://github.com/xmppx/xmppx/issues
 
 resolution: workspace
 
