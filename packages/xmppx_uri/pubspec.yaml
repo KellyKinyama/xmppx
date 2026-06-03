@@ -1,0 +1,15 @@
+name: xmppx_uri
+description: XEP-0147 XMPP URI scheme parser — port of @xmpp/uri.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_jid: ^0.0.1
+
+dev_dependencies:
+  test: ^1.25.0

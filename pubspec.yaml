@@ -28,3 +28,4 @@ workspace:
   - packages/xmppx_reconnect
   - packages/xmppx_component_core
   - packages/xmppx_sasl_anonymous
+  - packages/xmppx_uri
