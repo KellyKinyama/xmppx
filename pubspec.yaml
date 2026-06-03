@@ -31,3 +31,4 @@ workspace:
   - packages/xmppx_uri
   - packages/xmppx_time
   - packages/xmppx_debug
+  - packages/xmppx_quic

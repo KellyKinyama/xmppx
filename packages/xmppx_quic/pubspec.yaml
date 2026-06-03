@@ -12,9 +12,12 @@ publish_to: none
 environment:
   sdk: ^3.11.0
 
+resolution: workspace
+
 dependencies:
   dart_quiche:
     path: ../../../dart-quiche
+  xmppx_connection: any
 
 dev_dependencies:
   test: ^1.25.0
