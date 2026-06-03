@@ -1567,18 +1567,55 @@ class Server {
     final ownerBare = requester.bare().toString();
     final queryId = query.attrs['queryid'];
     String? withBare;
-    final x = query.getChild('x');
+    DateTime? startTime;
+    DateTime? endTime;
+    final x = query.getChild('x', nsXData) ?? query.getChild('x');
     if (x != null) {
+      // XEP-0313 §4.1: form, if present, MUST carry FORM_TYPE =
+      // 'urn:xmpp:mam:2'. Anything else is a bad-request.
+      String? formType;
       for (final f in x.getChildren('field')) {
-        if (f.attrs['var'] == 'with') {
-          final v = f.getChildText('value');
-          if (v != null && v.isNotEmpty) {
-            withBare = parseJid(v).bare().toString();
-          }
+        final v = f.attrs['var'];
+        final val = f.getChildText('value');
+        switch (v) {
+          case 'FORM_TYPE':
+            formType = val;
+          case 'with':
+            if (val != null && val.isNotEmpty) {
+              withBare = parseJid(val).bare().toString();
+            }
+          case 'start':
+            if (val != null && val.isNotEmpty) {
+              startTime = DateTime.tryParse(val)?.toUtc();
+              if (startTime == null) {
+                _replyIqError(requester, id, 'bad-request', 'modify');
+                return;
+              }
+            }
+          case 'end':
+            if (val != null && val.isNotEmpty) {
+              endTime = DateTime.tryParse(val)?.toUtc();
+              if (endTime == null) {
+                _replyIqError(requester, id, 'bad-request', 'modify');
+                return;
+              }
+            }
         }
       }
+      if (formType != null && formType != nsMam) {
+        _replyIqError(requester, id, 'bad-request', 'modify');
+        return;
+      }
     }
-    final all = archive.query(ownerBare: ownerBare, withBare: withBare);
+    var all = archive.query(ownerBare: ownerBare, withBare: withBare);
+    if (startTime != null) {
+      final s = startTime;
+      all = all.where((e) => !e.timestamp.isBefore(s)).toList(growable: false);
+    }
+    if (endTime != null) {
+      final e0 = endTime;
+      all = all.where((e) => !e.timestamp.isAfter(e0)).toList(growable: false);
+    }
     final total = all.length;
 
     // RSM (XEP-0059).

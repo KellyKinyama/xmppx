@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:test/test.dart';
 import 'package:xmppx_client/xmppx_client.dart';
+import 'package:xmppx_error/xmppx_error.dart';
 import 'package:xmppx_jid/xmppx_jid.dart' show JID, parseJid;
 import 'package:xmppx_server/xmppx_server.dart';
 import 'package:xmppx_xml/xmppx_xml.dart';
@@ -106,6 +107,64 @@ void main() {
           .getChild('forwarded', nsForward)!
           .getChild('message');
       expect(inner?.getChildText('body'), 'hi bob');
+    });
+
+    test('wrong FORM_TYPE yields <bad-request/>', () async {
+      final alice = await _bind('alice@example.com', 'secret');
+      final q = Element('query', {'xmlns': nsMam});
+      final x = q.c('x', {'xmlns': 'jabber:x:data', 'type': 'submit'});
+      x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t('urn:xmpp:mam:1');
+      final iq = Element('iq', {'type': 'set', 'to': 'example.com'})
+        ..appendChild(q);
+      StanzaError? err;
+      try {
+        await alice.iqCaller.request(iq).timeout(const Duration(seconds: 3));
+      } on StanzaError catch (e) {
+        err = e;
+      }
+      expect(err, isNotNull);
+      expect(err!.condition, 'bad-request');
+      expect(err.type, 'modify');
+    });
+
+    test("'start' filter excludes earlier messages", () async {
+      final alice = await _bind('alice@example.com', 'secret');
+      await _bind('bob@example.com', 'hunter2');
+
+      // m1 archived early.
+      await alice.send(
+        Element('message', {'to': 'bob@example.com', 'type': 'chat'})
+          ..c('body').t('early'),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      final cutoff = DateTime.now().toUtc();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await alice.send(
+        Element('message', {'to': 'bob@example.com', 'type': 'chat'})
+          ..c('body').t('late'),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      final collector = _collectMam(alice);
+      final q = Element('query', {'xmlns': nsMam});
+      final x = q.c('x', {'xmlns': 'jabber:x:data', 'type': 'submit'});
+      x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t('urn:xmpp:mam:2');
+      x.c('field', {'var': 'start'}).c('value').t(cutoff.toIso8601String());
+      final iq = Element('iq', {'type': 'set', 'to': 'example.com'})
+        ..appendChild(q);
+      await alice.iqCaller.request(iq).timeout(const Duration(seconds: 3));
+      final messages = await collector;
+      expect(messages.length, 1);
+      final body = messages.first
+          .getChild('result', nsMam)!
+          .getChild('forwarded', nsForward)!
+          .getChild('message')!
+          .getChildText('body');
+      expect(body, 'late');
     });
   });
 }
