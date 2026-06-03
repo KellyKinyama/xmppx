@@ -121,10 +121,16 @@ class S2SManager {
   final SrvResolver srvResolver;
   final SecurityContext? _defaultClientContext;
   final bool Function(X509Certificate)? _defaultOnBadCertificate;
-  final Map<String, Future<S2SPeer?>> _resolving = {};
+  final Map<String, Future<({S2SPeer? peer, int ttlSeconds})>>
+      _resolving = {};
   String get domain => server.domain;
 
   final Map<String, S2SPeer> _peers = {};
+  /// Wall-clock expiry for SRV-resolved peers. Entries are absent for
+  /// statically [registerPeer]-ed peers (they never expire). When
+  /// `DateTime.now()` passes the stored expiry the entry is dropped
+  /// from [_peers] on the next outbound attempt and re-resolved.
+  final Map<String, DateTime> _peerExpiry = {};
   final Map<String, _Outgoing> _outgoing = {};
   final Set<_Incoming> _incoming = {};
   ServerSocket? _listener;
@@ -136,6 +142,21 @@ class S2SManager {
   /// the peer's authoritative host:port to open the verify socket).
   void registerPeer(S2SPeer peer) {
     _peers[peer.domain] = peer;
+    // Static registration overrides any prior SRV expiry — the caller
+    // is asserting authoritative endpoint knowledge.
+    _peerExpiry.remove(peer.domain);
+  }
+
+  /// Drop any cached endpoint for [remote] and tear down its outgoing
+  /// connection. Next outbound stanza will re-resolve via SRV (if no
+  /// static [registerPeer] entry exists). Statically registered peers
+  /// can also be forgotten this way — caller can re-`registerPeer` to
+  /// install fresh endpoint data.
+  void forgetPeer(String remote) {
+    _peers.remove(remote);
+    _peerExpiry.remove(remote);
+    final out = _outgoing.remove(remote);
+    if (out != null) unawaited(out.close());
   }
 
   /// Bind the inbound s2s listener. Returns the bound port.
@@ -193,7 +214,15 @@ class S2SManager {
     if (to == null || to.isEmpty) return;
     final toJid = parseJid(to);
     final remote = toJid.domain;
-    final peer = _peers[remote];
+    var peer = _peers[remote];
+    if (peer != null) {
+      final expiry = _peerExpiry[remote];
+      if (expiry != null && DateTime.now().isAfter(expiry)) {
+        // SRV TTL elapsed — drop and re-resolve.
+        forgetPeer(remote);
+        peer = null;
+      }
+    }
     if (peer == null) {
       // Try DNS SRV before bouncing. While resolution is in flight
       // we queue the stanza on a Future so a burst of outbound
@@ -209,67 +238,83 @@ class S2SManager {
     Element stanza,
     JID from,
   ) async {
-    final peer =
+    final result =
         await _resolving.putIfAbsent(remote, () => _resolvePeer(remote));
-    // Clear the in-flight slot so the next lookup re-resolves (TTL
-    // honored by the upstream resolver; we don't cache here).
     _resolving.remove(remote);
+    final peer = result.peer;
     if (peer == null) {
       _bounceUnreachable(stanza, from);
       return;
     }
     _peers[remote] = peer;
+    if (result.ttlSeconds > 0) {
+      _peerExpiry[remote] = DateTime.now()
+          .add(Duration(seconds: result.ttlSeconds));
+    }
     _sendVia(peer, remote, stanza);
   }
 
   /// Look up the peer's preferred direct-TLS endpoint
   /// (`_xmpps-server._tcp.{remote}`, XEP-0368), then fall back to
   /// `_xmpp-server._tcp.{remote}` (RFC 6120 §3.2.1), then to an A/AAAA
-  /// record on port 5269. Returns `null` if none resolve.
-  Future<S2SPeer?> _resolvePeer(String remote) async {
+  /// record on port 5269. Returns `(null, 0)` if none resolve. The
+  /// second tuple element is the SRV record's TTL in seconds (0 for
+  /// the A/AAAA fallback — no TTL tracked there).
+  Future<({S2SPeer? peer, int ttlSeconds})> _resolvePeer(
+      String remote) async {
     // 1. Direct TLS (XEP-0368).
     final tlsRecs =
         await srvResolver.lookup('_xmpps-server._tcp.$remote');
     for (final r in tlsRecs) {
-      return S2SPeer(
-        remote,
-        r.target,
-        r.port,
-        tls: true,
-        clientContext: _defaultClientContext,
-        onBadCertificate: _defaultOnBadCertificate,
+      return (
+        peer: S2SPeer(
+          remote,
+          r.target,
+          r.port,
+          tls: true,
+          clientContext: _defaultClientContext,
+          onBadCertificate: _defaultOnBadCertificate,
+        ),
+        ttlSeconds: r.ttl,
       );
     }
     // 2. STARTTLS / plain (RFC 6120).
     final plainRecs =
         await srvResolver.lookup('_xmpp-server._tcp.$remote');
     for (final r in plainRecs) {
-      return S2SPeer(
-        remote,
-        r.target,
-        r.port,
-        tls: false,
-        // Auto-resolved peers inherit the default client context so
-        // they can opportunistically upgrade via STARTTLS (RFC 6120 §5).
-        clientContext: _defaultClientContext,
-        onBadCertificate: _defaultOnBadCertificate,
+      return (
+        peer: S2SPeer(
+          remote,
+          r.target,
+          r.port,
+          tls: false,
+          // Auto-resolved peers inherit the default client context so
+          // they can opportunistically upgrade via STARTTLS
+          // (RFC 6120 §5).
+          clientContext: _defaultClientContext,
+          onBadCertificate: _defaultOnBadCertificate,
+        ),
+        ttlSeconds: r.ttl,
       );
     }
     // 3. Fallback: A/AAAA on canonical port 5269.
     try {
       final addrs = await InternetAddress.lookup(remote);
       if (addrs.isNotEmpty) {
-        return S2SPeer(
-          remote,
-          remote,
-          5269,
-          tls: false,
-          clientContext: _defaultClientContext,
-          onBadCertificate: _defaultOnBadCertificate,
+        return (
+          peer: S2SPeer(
+            remote,
+            remote,
+            5269,
+            tls: false,
+            clientContext: _defaultClientContext,
+            onBadCertificate: _defaultOnBadCertificate,
+          ),
+          ttlSeconds: 0,
         );
       }
     } catch (_) {}
-    return null;
+    return (peer: null, ttlSeconds: 0);
   }
 
   void _sendVia(S2SPeer peer, String remote, Element stanza) {
@@ -282,11 +327,22 @@ class S2SManager {
         secret: secret,
         maxStanzaSize: maxStanzaSize,
       );
-      _outgoing[remote] = out;
-      out.done.whenComplete(() {
-        if (identical(_outgoing[remote], out)) _outgoing.remove(remote);
+      final created = out;
+      _outgoing[remote] = created;
+      created.done.whenComplete(() {
+        if (identical(_outgoing[remote], created)) {
+          _outgoing.remove(remote);
+        }
+        // If this connection never authenticated AND the peer came
+        // from SRV (i.e. has an expiry entry), evict the cache so the
+        // next outbound attempt re-resolves rather than re-dialling
+        // the same dead endpoint.
+        if (!created.authenticated && _peerExpiry.containsKey(remote)) {
+          _peers.remove(remote);
+          _peerExpiry.remove(remote);
+        }
       });
-      out.start();
+      created.start();
     }
     out.send(stanza);
   }
@@ -373,6 +429,7 @@ class _Outgoing {
   Parser _parser = Parser();
   String? _streamId;
   bool _authenticated = false;
+  bool get authenticated => _authenticated;
   final List<Element> _queue = [];
   final Completer<void> _done = Completer<void>();
   Future<void> get done => _done.future;

@@ -27,15 +27,18 @@ class SrvRecord {
     required this.weight,
     required this.port,
     required this.target,
+    this.ttl = 0,
   });
   final int priority;
   final int weight;
   final int port;
   final String target;
+  /// RFC 1035 TTL (seconds). 0 when unknown / not parsed.
+  final int ttl;
 
   @override
   String toString() =>
-      'SRV(prio=$priority weight=$weight target=$target:$port)';
+      'SRV(prio=$priority weight=$weight target=$target:$port ttl=$ttl)';
 }
 
 abstract class SrvResolver {
@@ -181,7 +184,11 @@ List<SrvRecord> _decodeResponse(Uint8List data, int expectedTxId) {
     off = _skipName(data, off);
     if (off + 10 > data.length) break;
     final rtype = (data[off] << 8) | data[off + 1];
-    // skip class(2)+ttl(4)
+    // class(2) at off+2..3 (ignored), ttl(4) at off+4..7.
+    final ttl = (data[off + 4] << 24) |
+        (data[off + 5] << 16) |
+        (data[off + 6] << 8) |
+        data[off + 7];
     final rdlength = (data[off + 8] << 8) | data[off + 9];
     final rdStart = off + 10;
     if (rdStart + rdlength > data.length) break;
@@ -199,6 +206,7 @@ List<SrvRecord> _decodeResponse(Uint8List data, int expectedTxId) {
           weight: weight,
           port: port,
           target: target,
+          ttl: ttl,
         ));
       }
     }
