@@ -1,0 +1,19 @@
+name: xmppx_admin
+description: Administrative HTTP+JSON REST API for an xmppx_server (users, sessions, rooms, message injection).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_jid: any
+  xmppx_xml: any
+  xmppx_server: any
+
+dev_dependencies:
+  xmppx_client: any
+  test: ^1.25.0
+  lints: ^5.0.0

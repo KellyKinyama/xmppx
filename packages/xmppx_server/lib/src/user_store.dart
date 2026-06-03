@@ -37,6 +37,15 @@ abstract class UserStore {
   /// token to compute HMAC-SHA-256(token, "Initiator" | "Responder").
   String? lookupFastToken(String user);
 
+  /// Enumerate all known account local-parts. Optional — default impls
+  /// return empty so external/LDAP-backed stores that cannot list users
+  /// still satisfy the interface. Admin REST listings use this.
+  Iterable<String> listUsers() => const <String>[];
+
+  /// Remove [user]. Returns true iff the account existed and was deleted.
+  /// Default no-op (false) for read-only / external stores.
+  bool deleteUser(String user) => false;
+
   /// In-memory store. [users] maps `user` (bare local part) → password.
   factory UserStore.inMemory(Map<String, String> users) =>
       _InMemoryUserStore(Map.of(users));
@@ -87,4 +96,15 @@ class _InMemoryUserStore implements UserStore {
 
   @override
   String? lookupFastToken(String user) => _fastTokens[user];
+
+  @override
+  Iterable<String> listUsers() => _users.keys;
+
+  @override
+  bool deleteUser(String user) {
+    if (!_users.containsKey(user)) return false;
+    _users.remove(user);
+    _fastTokens.remove(user);
+    return true;
+  }
 }

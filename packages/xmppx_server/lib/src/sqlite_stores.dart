@@ -205,6 +205,19 @@ class _SqliteUserStore implements UserStore {
     if (r.isEmpty) return null;
     return r.first['fast_token'] as String?;
   }
+
+  @override
+  Iterable<String> listUsers() {
+    final rows = _db.select('SELECT user FROM users ORDER BY user');
+    return [for (final r in rows) r['user'] as String];
+  }
+
+  @override
+  bool deleteUser(String user) {
+    if (!exists(user)) return false;
+    _db.execute('DELETE FROM users WHERE user = ?', [user]);
+    return true;
+  }
 }
 
 // -- roster ---------------------------------------------------------------

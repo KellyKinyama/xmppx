@@ -258,6 +258,10 @@ class Server {
   int get port => _ss?.port ?? 0;
   String get address => _ss?.address.address ?? '';
 
+  /// When this server instance was constructed. Useful for admin uptime
+  /// reporting (XEP-0012 / XEP-0157 / REST `/api/info`).
+  DateTime get startedAt => _startedAt;
+
   /// disco#info features advertised on the server JID.
   List<String> get discoFeatures => [
     nsDiscoInfo,
