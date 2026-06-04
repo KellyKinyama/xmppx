@@ -338,6 +338,9 @@ class Server {
     '$nsPubsub#persistent-items',
     nsBookmarks2,
     '$nsBookmarks2+notify',
+    nsAvatarData,
+    nsAvatarMetadata,
+    '$nsAvatarMetadata+notify',
     if (inBandRegistration) nsRegister,
   ];
 
@@ -1597,6 +1600,11 @@ class Server {
         itemId: itemId,
         payload: _cloneElement(payload),
       );
+      // XEP-0398: mirror PEP avatar publishes into the user's vCard
+      // PHOTO so legacy XEP-0153/0054 clients see the same picture.
+      if (node == nsAvatarData || node == nsAvatarMetadata) {
+        _syncAvatarFromPep(ownerBare);
+      }
       // iq result echoes the published item id.
       final reply = Element('iq', {
         'type': 'result',
@@ -1852,8 +1860,12 @@ class Server {
   }
 
   void _applyVCardSet(JID from, String id, Element vcard) {
-    vcardStore.put(from.bare().toString(), _cloneElement(vcard));
+    final bare = from.bare().toString();
+    vcardStore.put(bare, _cloneElement(vcard));
     _replyEmptyResult(from, id);
+    // XEP-0398: mirror vCard PHOTO into the user's PEP avatar nodes so
+    // modern XEP-0084 clients see the same picture.
+    _syncAvatarFromVCard(from, bare);
   }
 
   Element _cloneOrEmptyVCard(Element? stored) {
@@ -1894,6 +1906,104 @@ class Server {
       x.c('photo');
     }
     presence.appendChild(x);
+  }
+
+  // -- XEP-0398 PEP/vCard avatar bridging --
+
+  /// Copy the user's vCard `<PHOTO/>` into the PEP `urn:xmpp:avatar:data`
+  /// and `urn:xmpp:avatar:metadata` nodes. No-op if the vCard has no
+  /// inline photo binary.
+  void _syncAvatarFromVCard(JID owner, String bareJid) {
+    final vc = vcardStore.get(bareJid);
+    if (vc == null) return;
+    final photo = vc.getChild('PHOTO');
+    if (photo == null) return;
+    final binval = photo.getChild('BINVAL');
+    final type = photo.getChildText('TYPE') ?? 'image/png';
+    if (binval == null) return;
+    final b64 = binval.text.replaceAll(RegExp(r'\s+'), '');
+    if (b64.isEmpty) return;
+    final List<int> bytes;
+    try {
+      bytes = base64.decode(b64);
+    } on FormatException {
+      return;
+    }
+    final hash = sha1.convert(bytes).toString();
+    // Skip if PEP already has this hash (avoid feedback loop with
+    // _syncAvatarFromPep when both publish to the other).
+    final existing =
+        pepStore.items(ownerBare: bareJid, node: nsAvatarData, max: 1);
+    if (existing.isNotEmpty && existing.last.id == hash) return;
+
+    final dataEl = Element('data', {'xmlns': nsAvatarData})..t(b64);
+    pepStore.publish(
+      ownerBare: bareJid,
+      node: nsAvatarData,
+      itemId: hash,
+      payload: dataEl,
+    );
+    _broadcastPepEvent(owner, nsAvatarData, hash, dataEl);
+
+    final metaEl = Element('metadata', {'xmlns': nsAvatarMetadata});
+    metaEl.c('info', {
+      'id': hash,
+      'bytes': bytes.length.toString(),
+      'type': type,
+    });
+    pepStore.publish(
+      ownerBare: bareJid,
+      node: nsAvatarMetadata,
+      itemId: hash,
+      payload: metaEl,
+    );
+    _broadcastPepEvent(owner, nsAvatarMetadata, hash, metaEl);
+  }
+
+  /// Copy the user's latest PEP avatar into their vCard `<PHOTO/>` so
+  /// legacy XEP-0153 clients see the same image. Requires both the
+  /// `urn:xmpp:avatar:data` item (binary) and the matching
+  /// `urn:xmpp:avatar:metadata` `<info type>` (mime type).
+  void _syncAvatarFromPep(String bareJid) {
+    final dataItems =
+        pepStore.items(ownerBare: bareJid, node: nsAvatarData, max: 1);
+    if (dataItems.isEmpty) return;
+    final dataItem = dataItems.last;
+    if (dataItem.payload.name != 'data') return;
+    final b64 = dataItem.payload.text.replaceAll(RegExp(r'\s+'), '');
+    if (b64.isEmpty) return;
+
+    String type = 'image/png';
+    final metaItems = pepStore.items(
+      ownerBare: bareJid,
+      node: nsAvatarMetadata,
+      max: 8,
+    );
+    for (final m in metaItems) {
+      if (m.id != dataItem.id) continue;
+      final info = m.payload.getChild('info');
+      final t = info?.attrs['type'];
+      if (t != null && t.isNotEmpty) {
+        type = t;
+        break;
+      }
+    }
+
+    final existing = vcardStore.get(bareJid) ??
+        Element('vCard', {'xmlns': nsVCard});
+    final vc = _cloneElement(existing);
+    // Skip if vCard already carries the same binary (avoid feedback
+    // loop with _syncAvatarFromVCard).
+    final curBinval = vc.getChild('PHOTO')?.getChildText('BINVAL');
+    if (curBinval != null &&
+        curBinval.replaceAll(RegExp(r'\s+'), '') == b64) {
+      return;
+    }
+    vc.children.removeWhere((e) => e is Element && e.name == 'PHOTO');
+    final photo = vc.c('PHOTO');
+    photo.c('TYPE').t(type);
+    photo.c('BINVAL').t(b64);
+    vcardStore.put(bareJid, vc);
   }
 
   // -- last activity (XEP-0012) -------------------------------------------
