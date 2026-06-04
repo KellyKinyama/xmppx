@@ -336,6 +336,8 @@ class Server {
     '$nsPubsub#auto-create',
     '$nsPubsub#retract-items',
     '$nsPubsub#persistent-items',
+    nsBookmarks2,
+    '$nsBookmarks2+notify',
     if (inBandRegistration) nsRegister,
   ];
 
@@ -1576,6 +1578,19 @@ class Server {
       final itemId = (itemEl.attrs['id']?.isNotEmpty ?? false)
           ? itemEl.attrs['id']!
           : 'pep-${++_sidCounter}-${DateTime.now().microsecondsSinceEpoch}';
+      // XEP-0402 §4.3: bookmarks:1 node accepts only <conference
+      // xmlns='urn:xmpp:bookmarks:1'/> items whose id is a JID.
+      if (node == nsBookmarks2) {
+        if (payload.name != 'conference' ||
+            payload.attrs['xmlns'] != nsBookmarks2) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+        if (!_isValidJid(itemId)) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+      }
       pepStore.publish(
         ownerBare: ownerBare,
         node: node,
@@ -2466,6 +2481,29 @@ class Server {
       });
       onPushNotification?.call(recipientBare, b, stanza);
     }
+  }
+
+  // -- XEP-0402 bookmarks 2 --
+
+  static bool _isValidJid(String s) {
+    final at = s.indexOf('@');
+    if (at <= 0 || at == s.length - 1) return false;
+    final domain = s.substring(at + 1);
+    if (domain.contains('/') || domain.contains('@') || domain.isEmpty) {
+      return false;
+    }
+    return true;
+  }
+
+  /// XEP-0402: snapshot of [userBare]'s bookmarked conferences as
+  /// `<conference xmlns='urn:xmpp:bookmarks:1'/>` payload elements,
+  /// keyed by room JID (the PEP item id).
+  Map<String, Element> bookmarks2(String userBare) {
+    final out = <String, Element>{};
+    for (final it in pepStore.items(ownerBare: userBare, node: nsBookmarks2)) {
+      out[it.id] = it.payload;
+    }
+    return out;
   }
 
   /// Decide whether [msg] is eligible for carbon forking and, if so,
