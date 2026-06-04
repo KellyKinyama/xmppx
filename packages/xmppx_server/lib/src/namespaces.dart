@@ -88,3 +88,7 @@ const String nsBookmarks1 = 'storage:bookmarks';
 const String nsAvatarData = 'urn:xmpp:avatar:data';
 const String nsAvatarMetadata = 'urn:xmpp:avatar:metadata';
 const String nsMdsDisplayed = 'urn:xmpp:mds:displayed:0';
+const String nsUserMood = 'http://jabber.org/protocol/mood';
+const String nsUserActivity = 'http://jabber.org/protocol/activity';
+const String nsUserTune = 'http://jabber.org/protocol/tune';
+const String nsUserLocation = 'http://jabber.org/protocol/geoloc';

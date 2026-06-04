@@ -396,6 +396,14 @@ class Server {
     '$nsAvatarMetadata+notify',
     nsMdsDisplayed,
     '$nsMdsDisplayed+notify',
+    nsUserMood,
+    '$nsUserMood+notify',
+    nsUserActivity,
+    '$nsUserActivity+notify',
+    nsUserTune,
+    '$nsUserTune+notify',
+    nsUserLocation,
+    '$nsUserLocation+notify',
     if (inBandRegistration) nsRegister,
   ];
 
@@ -1666,6 +1674,24 @@ class Server {
           return;
         }
         if (!_isValidJid(itemId)) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+      }
+      // XEP-0107/0108/0118/0080 PEP payload nodes: the published item's
+      // child element MUST be `<mood|activity|tune|geoloc xmlns=node>`.
+      // An empty payload element is allowed (XEP-0163 §5.5: clearing
+      // the published state for that PEP topic).
+      const _pepPayloadNames = <String, String>{
+        nsUserMood: 'mood',
+        nsUserActivity: 'activity',
+        nsUserTune: 'tune',
+        nsUserLocation: 'geoloc',
+      };
+      final expectedName = _pepPayloadNames[node];
+      if (expectedName != null) {
+        if (payload.name != expectedName ||
+            payload.attrs['xmlns'] != node) {
           _replyIqError(from, id, 'bad-request', 'modify');
           return;
         }
