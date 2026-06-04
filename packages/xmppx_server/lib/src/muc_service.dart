@@ -71,7 +71,15 @@ class MucService {
   /// JID domain this service answers on (e.g. `conference.example.com`).
   final String host;
 
+  /// Static, ctor-seeded hats keyed by `<roomBare>/<nick>`. Kept for
+  /// backwards-compat with the original Hat constructor API. Read-only.
   final Map<String, List<Hat>> _hats;
+
+  /// XEP-0317 hats applied at runtime via the `<hats xmlns='urn:xmpp:hats:0'>`
+  /// IQ. Keyed by `roomBare` then by the wearer's bare JID so hats
+  /// survive nickname changes. Read by [_stampHats] in addition to the
+  /// nick-keyed seed map.
+  final Map<String, Map<String, List<Hat>>> _dynamicHats = {};
 
   final Map<String, _Room> _rooms = {};
 
@@ -391,7 +399,7 @@ class MucService {
       if (newRoomCode) x.c('status', {'code': '201'});
     }
     p.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
-    _stampHats(p, roomBare, occupant.nick);
+    _stampHats(p, roomBare, occupant);
     return p;
   }
 
@@ -490,6 +498,11 @@ class MucService {
     final regQ = iq.getChild('query', nsRegister);
     if (regQ != null) {
       return _handleRegisterIq(iq, from, toJid, type, id, regQ, deliver);
+    }
+
+    final hatsQ = iq.getChild('hats', nsHats);
+    if (hatsQ != null) {
+      return _handleHatsIq(iq, from, toJid, type, id, hatsQ, deliver);
     }
     return false;
   }
@@ -1240,6 +1253,122 @@ class MucService {
   }
 
   // ====================================================================
+  // XEP-0317 Hats
+  // ====================================================================
+
+  /// XEP-0317 §3: owners assign or remove `<hat/>`s on room occupants
+  /// via a `<hats xmlns='urn:xmpp:hats:0'>` set-iq carrying
+  /// `<addhats>` / `<removehats>` blocks. Each block lists one or more
+  /// `<user jid='...'><hat uri='...' [title='...']/></user>` entries.
+  /// After applying the changes the affected occupants' presence is
+  /// re-broadcast so other participants see the updated hat list.
+  bool _handleHatsIq(
+    Element iq,
+    JID from,
+    JID toJid,
+    String? type,
+    String id,
+    Element hatsQ,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+      return true;
+    }
+    if (type != 'set') {
+      _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+      return true;
+    }
+    final senderBare = from.bare().toString();
+    final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+    if (aff != MucAffiliation.owner && aff != MucAffiliation.admin) {
+      _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+      return true;
+    }
+
+    final addBlock = hatsQ.getChild('addhats');
+    final removeBlock = hatsQ.getChild('removehats');
+    if (addBlock == null && removeBlock == null) {
+      _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+      return true;
+    }
+
+    final touchedJids = <String>{};
+    final perRoom = _dynamicHats.putIfAbsent(roomBare, () => {});
+
+    if (addBlock != null) {
+      for (final user in addBlock.getChildren('user').whereType<Element>()) {
+        final jid = user.attrs['jid'];
+        if (jid == null || jid.isEmpty) continue;
+        final list = perRoom.putIfAbsent(jid, () => <Hat>[]);
+        for (final h in user.getChildren('hat').whereType<Element>()) {
+          final uri = h.attrs['uri'];
+          if (uri == null || uri.isEmpty) continue;
+          list.removeWhere((existing) => existing.uri == uri);
+          list.add(Hat(uri: uri, title: h.attrs['title']));
+        }
+        touchedJids.add(jid);
+      }
+    }
+    if (removeBlock != null) {
+      for (final user in removeBlock.getChildren('user').whereType<Element>()) {
+        final jid = user.attrs['jid'];
+        if (jid == null || jid.isEmpty) continue;
+        final list = perRoom[jid];
+        if (list == null) continue;
+        final hatChildren =
+            user.getChildren('hat').whereType<Element>().toList();
+        if (hatChildren.isEmpty) {
+          // Empty <user/> wipes every hat for that user.
+          perRoom.remove(jid);
+        } else {
+          for (final h in hatChildren) {
+            final uri = h.attrs['uri'];
+            if (uri == null) continue;
+            list.removeWhere((existing) => existing.uri == uri);
+          }
+          if (list.isEmpty) perRoom.remove(jid);
+        }
+        touchedJids.add(jid);
+      }
+    }
+
+    _sendIqResult(toJid, from, id, deliver);
+
+    // Re-broadcast presence for each touched user that has a live
+    // occupant in the room so other participants see the new hats.
+    for (final wearerBare in touchedJids) {
+      _Occupant? wearer;
+      for (final occ in room.byNick.values) {
+        if (occ.fullJid.bare().toString() == wearerBare) {
+          wearer = occ;
+          break;
+        }
+      }
+      if (wearer == null) continue;
+      final wearerAff =
+          room.affiliations[wearerBare] ?? MucAffiliation.none;
+      for (final viewer in room.byNick.values) {
+        deliver(
+          viewer.fullJid,
+          _buildOccupantPresence(
+            roomBare: roomBare,
+            occupant: wearer,
+            to: viewer.fullJid,
+            affiliation: wearerAff,
+            role: wearer.role,
+            selfCode:
+                viewer.fullJid.toString() == wearer.fullJid.toString(),
+          ),
+        );
+      }
+    }
+    return true;
+  }
+
+  // ====================================================================
   // Message
   // ====================================================================
 
@@ -1584,11 +1713,19 @@ class MucService {
   // Helpers
   // ====================================================================
 
-  void _stampHats(Element p, String roomBare, String nick) {
-    final hats = _hats['$roomBare/$nick'];
-    if (hats == null || hats.isEmpty) return;
+  void _stampHats(Element p, String roomBare, _Occupant occupant) {
+    final fromStatic = _hats['$roomBare/${occupant.nick}'] ?? const <Hat>[];
+    final fromDynamic = _dynamicHats[roomBare]
+            ?[occupant.fullJid.bare().toString()] ??
+        const <Hat>[];
+    if (fromStatic.isEmpty && fromDynamic.isEmpty) return;
+    final seen = <String>{};
+    final merged = <Hat>[];
+    for (final h in [...fromStatic, ...fromDynamic]) {
+      if (seen.add(h.uri)) merged.add(h);
+    }
     final h = p.c('hats', {'xmlns': nsHats});
-    for (final entry in hats) {
+    for (final entry in merged) {
       final attrs = <String, String>{'uri': entry.uri};
       if (entry.title != null) attrs['title'] = entry.title!;
       h.c('hat', attrs);
