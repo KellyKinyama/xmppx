@@ -349,6 +349,17 @@ class Server {
   String? _welcomeSubject;
   String? _welcomeBody;
   final Set<String> _welcomed = <String>{};
+
+  /// XEP-0133 §4.10/§4.11 communication blacklist & whitelist.
+  /// Each entry is a bare JID (`local@domain`) or a bare domain
+  /// (`domain`). When [_whitelist] is non-empty it acts as an allow-list:
+  /// any sender whose bare JID nor domain matches an entry is blocked.
+  /// When [_whitelist] is empty, [_blacklist] acts as a deny-list.
+  /// Enforced on local session bind (kick on `policy-violation`) and on
+  /// every stanza arriving from a federated peer via
+  /// [routeRemoteInbound].
+  final Set<String> _blacklist = <String>{};
+  final Set<String> _whitelist = <String>{};
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -615,6 +626,8 @@ class Server {
   /// must only call this after the peer's `from` domain has been
   /// dialback-verified.
   void routeRemoteInbound(Element stanza, JID from) {
+    // XEP-0133 §4.10/§4.11: drop stanzas from blocked peers.
+    if (_isBlocked(from)) return;
     _route(stanza, from);
   }
 
@@ -669,6 +682,11 @@ class Server {
         _sessions.putIfAbsent(bareKey, () => []).add(stream);
         events.emit('session', stream);
         events.emit('session-bound', j);
+        // XEP-0133 §4.10/§4.11: enforce block list at bind.
+        if (_isBlocked(j)) {
+          unawaited(stream.closeWithStreamError('policy-violation'));
+          return;
+        }
         // XEP-0133 §3.6: deliver the current Message Of The Day to every
         // newly bound full JID, as a `<message type='headline'/>` from
         // the server domain. Skip if no MOTD configured.
@@ -2606,6 +2624,20 @@ class Server {
           },
         ),
         AdHocCommand(
+          node: '$nsAdmin#edit-blacklist',
+          name: 'Edit Blacklist',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) =>
+              _editBlockList(cmd, whitelist: false),
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#edit-whitelist',
+          name: 'Edit Whitelist',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) =>
+              _editBlockList(cmd, whitelist: true),
+        ),
+        AdHocCommand(
           node: '$nsAdmin#change-user-password',
           name: 'Change User Password',
           adminOnly: true,
@@ -3062,6 +3094,75 @@ class Server {
     _welcomed.clear();
     return AdHocResult.completed(
         noteType: 'info', noteText: 'welcome message set');
+  }
+
+  /// True when [from] is blocked by the current black/white list.
+  /// Match is exact on either the bare JID or the bare domain.
+  bool _isBlocked(JID from) {
+    final bare = from.bare().toString();
+    final dom = from.domain;
+    if (_whitelist.isNotEmpty) {
+      return !(_whitelist.contains(bare) || _whitelist.contains(dom));
+    }
+    return _blacklist.contains(bare) || _blacklist.contains(dom);
+  }
+
+  /// Number of currently-bound local sessions whose bound JID is
+  /// blocked by the current black/white list. Used after a list edit
+  /// to kick newly-blocked users.
+  int _kickBlockedSessions() {
+    var killed = 0;
+    for (final entry in _sessions.entries.toList()) {
+      for (final s in entry.value.toList()) {
+        final j = s.boundJid;
+        if (j != null && _isBlocked(j)) {
+          unawaited(s.closeWithStreamError('policy-violation'));
+          killed++;
+        }
+      }
+    }
+    return killed;
+  }
+
+  /// XEP-0133 §4.10 / §4.11 shared form for #edit-blacklist and
+  /// #edit-whitelist. The form's only field is a text-multi list
+  /// pre-filled with the current entries; on submit it replaces the
+  /// active set wholesale and kicks any newly-blocked local sessions.
+  AdHocResult _editBlockList(Element cmd, {required bool whitelist}) {
+    final field = whitelist ? 'whitelistjids' : 'blacklistjids';
+    final label =
+        whitelist ? 'The whitelist (JIDs or domains)' : 'The blacklist (JIDs or domains)';
+    final target = whitelist ? _whitelist : _blacklist;
+    final submit = cmd.getChild('x', nsXData);
+    if (submit == null || submit.attrs['type'] != 'submit') {
+      final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+      form.c('title').t(whitelist ? 'Editing the Whitelist' : 'Editing the Blacklist');
+      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t(nsAdmin);
+      final f = form.c('field', {
+        'var': field,
+        'type': 'text-multi',
+        'label': label,
+      });
+      final current = target.toList()..sort();
+      for (final v in current) {
+        f.c('value').t(v);
+      }
+      return AdHocResult.executing(
+          payload: form, defaultAction: 'complete');
+    }
+    final fields = _formFields(submit);
+    final values = fields[field] ?? const <String>[];
+    target
+      ..clear()
+      ..addAll(values.where((v) => v.isNotEmpty));
+    final killed = _kickBlockedSessions();
+    return AdHocResult.completed(
+        noteType: 'info',
+        noteText: whitelist
+            ? 'whitelist updated (${target.length} entries, $killed session(s) kicked)'
+            : 'blacklist updated (${target.length} entries, $killed session(s) kicked)');
   }
 
   /// Extract `<field var='X'><value>...</value>*</field>` entries from
