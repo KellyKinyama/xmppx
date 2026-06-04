@@ -846,12 +846,20 @@ class Server {
       }
       if (stanza.name == 'message') {
         final mtype = stanza.attrs['type'];
-        if (mtype == null || mtype == 'chat' || mtype == 'normal') {
+        final forced = _hasHint(stanza, 'store');
+        if (forced || mtype == null || mtype == 'chat' || mtype == 'normal') {
           // Archive to sender's archive even though recipient is offline.
-          _archiveMessage(stanza, from.bare().toString(), bareKey);
-          offlineStore.enqueue(bareKey, stanza);
-          onOfflineMessage?.call(bareKey, stanza);
-          events.emit('offline', stanza);
+          if (!_hasHint(stanza, 'no-store') &&
+              !_hasHint(stanza, 'no-permanent-store')) {
+            _archiveMessage(stanza, from.bare().toString(), bareKey);
+          }
+          if (!_hasHint(stanza, 'no-store')) {
+            offlineStore.enqueue(bareKey, stanza);
+            onOfflineMessage?.call(bareKey, stanza);
+            events.emit('offline', stanza);
+          } else {
+            events.emit('drop', stanza);
+          }
           return;
         }
       }
@@ -860,7 +868,10 @@ class Server {
     }
     if (stanza.name == 'message') {
       final mtype = stanza.attrs['type'];
-      if (mtype == null || mtype == 'chat' || mtype == 'normal') {
+      final forced = _hasHint(stanza, 'store');
+      if ((forced || mtype == null || mtype == 'chat' || mtype == 'normal') &&
+          !_hasHint(stanza, 'no-store') &&
+          !_hasHint(stanza, 'no-permanent-store')) {
         _archiveMessage(stanza, from.bare().toString(), bareKey);
       }
     }
@@ -2461,6 +2472,11 @@ class Server {
       id: sid,
     );
   }
+
+  // XEP-0334 message processing hints. Returns true iff [msg] carries a
+  // direct child <[name] xmlns='urn:xmpp:hints'/>.
+  bool _hasHint(Element msg, String name) =>
+      msg.getChild(name, nsHints) != null;
 
   // -- presence ------------------------------------------------------------
 
