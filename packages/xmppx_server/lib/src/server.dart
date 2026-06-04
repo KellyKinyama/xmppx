@@ -341,6 +341,14 @@ class Server {
   /// admin commands.
   String? _motdSubject;
   String? _motdBody;
+
+  /// XEP-0133 §4.5/§4.6 Welcome message. Sent once per bare JID, the
+  /// first time a session for that account binds, as a
+  /// `<message type='headline'/>` from the server domain. Managed via
+  /// the #set-welcome / #delete-welcome admin commands.
+  String? _welcomeSubject;
+  String? _welcomeBody;
+  final Set<String> _welcomed = <String>{};
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -674,6 +682,22 @@ class Server {
             msg.c('subject').t(_motdSubject!);
           }
           msg.c('body').t(_motdBody!);
+          _deliverToJid(j, msg);
+        }
+        // XEP-0133 §4.5: deliver the welcome message once per bare JID,
+        // the first time any session for that account binds.
+        if (_welcomeBody != null &&
+            _welcomeBody!.isNotEmpty &&
+            _welcomed.add(bareKey)) {
+          final msg = Element('message', {
+            'type': 'headline',
+            'from': domain,
+            'to': j.toString(),
+          });
+          if (_welcomeSubject != null && _welcomeSubject!.isNotEmpty) {
+            msg.c('subject').t(_welcomeSubject!);
+          }
+          msg.c('body').t(_welcomeBody!);
           _deliverToJid(j, msg);
         }
       }
@@ -2563,6 +2587,25 @@ class Server {
           },
         ),
         AdHocCommand(
+          node: '$nsAdmin#set-welcome',
+          name: 'Set Welcome Message',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) => _welcomeSet(cmd),
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#delete-welcome',
+          name: 'Delete Welcome Message',
+          adminOnly: true,
+          execute: (_, __) {
+            _welcomeSubject = null;
+            _welcomeBody = null;
+            // Re-arm: if a new welcome is set later, prior recipients
+            // should receive it the next time they bind.
+            _welcomed.clear();
+            return null;
+          },
+        ),
+        AdHocCommand(
           node: '$nsAdmin#change-user-password',
           name: 'Change User Password',
           adminOnly: true,
@@ -2982,6 +3025,43 @@ class Server {
     _motdBody = body;
     return AdHocResult.completed(
         noteType: 'info', noteText: prefill ? 'MOTD updated' : 'MOTD set');
+  }
+
+  /// XEP-0133 §4.5 #set-welcome form-render / submit-process.
+  AdHocResult _welcomeSet(Element cmd) {
+    final submit = cmd.getChild('x', nsXData);
+    if (submit == null || submit.attrs['type'] != 'submit') {
+      final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+      form.c('title').t('Setting the Welcome Message');
+      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t(nsAdmin);
+      form.c('field', {
+        'var': 'subject',
+        'type': 'text-single',
+        'label': 'Subject',
+      });
+      form.c('field', {
+        'var': 'body',
+        'type': 'text-multi',
+        'label': 'Welcome Message',
+      }).c('required');
+      return AdHocResult.executing(
+          payload: form, defaultAction: 'complete');
+    }
+    final fields = _formFields(submit);
+    final body = (fields['body'] ?? const <String>[]).join('\n');
+    final subject = fields['subject']?.firstOrNull;
+    if (body.isEmpty) {
+      return AdHocResult.completed(
+          noteType: 'error', noteText: 'welcome body is empty');
+    }
+    _welcomeSubject = subject;
+    _welcomeBody = body;
+    // A new welcome message should reach all users on next bind.
+    _welcomed.clear();
+    return AdHocResult.completed(
+        noteType: 'info', noteText: 'welcome message set');
   }
 
   /// Extract `<field var='X'><value>...</value>*</field>` entries from
