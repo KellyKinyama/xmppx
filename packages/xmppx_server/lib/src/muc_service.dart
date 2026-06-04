@@ -504,6 +504,11 @@ class MucService {
     if (hatsQ != null) {
       return _handleHatsIq(iq, from, toJid, type, id, hatsQ, deliver);
     }
+
+    final pubsubQ = iq.getChild('pubsub', nsPubsub);
+    if (pubsubQ != null) {
+      return _handleAvatarPubsubIq(iq, from, toJid, type, id, pubsubQ, deliver);
+    }
     return false;
   }
 
@@ -1369,9 +1374,114 @@ class MucService {
   }
 
   // ====================================================================
-  // Message
+  // XEP-0486 MUC Avatars
   // ====================================================================
 
+  /// Pubsub-shaped IQ to a room JID. Only the avatar:data and
+  /// avatar:metadata nodes are accepted (XEP-0486 §3). Publish is
+  /// owner-only; get is open to anyone who can address the room.
+  bool _handleAvatarPubsubIq(
+    Element iq,
+    JID from,
+    JID toJid,
+    String? type,
+    String id,
+    Element pubsubQ,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+      return true;
+    }
+
+    final publish = pubsubQ.getChild('publish');
+    final items = pubsubQ.getChild('items');
+
+    if (type == 'set' && publish != null) {
+      final node = publish.attrs['node'];
+      if (node != nsAvatarData && node != nsAvatarMetadata) {
+        _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+        return true;
+      }
+      final senderBare = from.bare().toString();
+      final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+      if (aff != MucAffiliation.owner) {
+        _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+        return true;
+      }
+      final item = publish.getChild('item');
+      if (item == null) {
+        _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+        return true;
+      }
+      final payload = item.childElements.isEmpty
+          ? null
+          : item.childElements.first;
+      final itemId = item.attrs['id'] ?? 'current';
+      if (node == nsAvatarData) {
+        if (payload == null ||
+            payload.name != 'data' ||
+            payload.attrs['xmlns'] != nsAvatarData) {
+          _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+          return true;
+        }
+        room.avatarData = _deepClone(payload);
+        room.avatarDataItemId = itemId;
+      } else {
+        if (payload == null ||
+            payload.name != 'metadata' ||
+            payload.attrs['xmlns'] != nsAvatarMetadata) {
+          _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+          return true;
+        }
+        room.avatarMetadata = _deepClone(payload);
+        room.avatarMetadataItemId = itemId;
+      }
+      _sendIqResult(toJid, from, id, deliver);
+      return true;
+    }
+
+    if (type == 'get' && items != null) {
+      final node = items.attrs['node'];
+      Element? payload;
+      String? itemId;
+      if (node == nsAvatarData) {
+        payload = room.avatarData;
+        itemId = room.avatarDataItemId;
+      } else if (node == nsAvatarMetadata) {
+        payload = room.avatarMetadata;
+        itemId = room.avatarMetadataItemId;
+      } else {
+        _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+        return true;
+      }
+      if (payload == null) {
+        _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+        return true;
+      }
+      final reply = Element('iq', {
+        'type': 'result',
+        'id': id,
+        'from': toJid.toString(),
+        'to': from.toString(),
+      });
+      final ps = reply.c('pubsub', {'xmlns': nsPubsub});
+      final itemsEl = ps.c('items', {'node': node!});
+      itemsEl
+          .c('item', {'id': itemId!})
+          .appendChild(_deepClone(payload));
+      deliver(from, reply);
+      return true;
+    }
+
+    _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+    return true;
+  }
+
+  // ====================================================================
+  // Message
   // ====================================================================
   // XEP-0045 §7.5 private messages
   // ====================================================================
@@ -1828,6 +1938,15 @@ class _Room {
   String subject = '';
   String? subjectFrom;
   DateTime? subjectSetAt;
+
+  /// XEP-0486 MUC avatars: server-side storage of the room's avatar
+  /// data + metadata items (PEP-style, but addressed to the room JID).
+  /// Both are nullable until an owner publishes via
+  /// `<pubsub xmlns=...>publish</pubsub>` to the room.
+  Element? avatarData;
+  String avatarDataItemId = 'current';
+  Element? avatarMetadata;
+  String avatarMetadataItemId = 'current';
 
   final List<_Archived> history = [];
 

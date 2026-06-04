@@ -2369,6 +2369,8 @@ class Server {
       q.c('feature', {'var': nsMuc});
       q.c('feature', {'var': nsHats});
       q.c('feature', {'var': nsOccupantId});
+      q.c('feature', {'var': nsAvatarData});
+      q.c('feature', {'var': nsAvatarMetadata});
     }
     _deliverToJid(requester, reply);
   }
