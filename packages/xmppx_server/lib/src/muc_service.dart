@@ -1238,6 +1238,22 @@ class MucService {
     void Function(JID, Element) deliver,
   ) {
     final type = msg.attrs['type'];
+
+    // XEP-0045 §7.8: mediated invitations / declines.
+    final mucUserX = msg.getChild('x', nsMucUser);
+    if (mucUserX != null && type != 'groupchat' && type != 'error') {
+      final invite = mucUserX.getChild('invite');
+      final decline = mucUserX.getChild('decline');
+      if (invite != null) {
+        _handleInvite(msg, from, toJid, mucUserX, invite, deliver);
+        return;
+      }
+      if (decline != null) {
+        _handleDecline(msg, from, toJid, decline, deliver);
+        return;
+      }
+    }
+
     if (type != 'groupchat') return;
     final roomBare = toJid.bare().toString();
     final room = _rooms[roomBare];
@@ -1311,6 +1327,129 @@ class MucService {
         stanza: archived,
       );
     }
+  }
+
+  // ====================================================================
+  // XEP-0045 §7.8 mediated invitations / declines
+  // ====================================================================
+
+  void _handleInvite(
+    Element msg,
+    JID from,
+    JID toJid,
+    Element mucUserX,
+    Element invite,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final inviterBare = from.bare().toString();
+    final inviteeStr = invite.attrs['to'];
+    if (inviteeStr == null || inviteeStr.isEmpty) {
+      _bounceMessageError(msg, from, 'bad-request', 'modify', deliver);
+      return;
+    }
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _bounceMessageError(msg, from, 'item-not-found', 'cancel', deliver);
+      return;
+    }
+    // Inviter must be in the room (XEP-0045 §7.8.1).
+    final inviterOcc = room.byFullJid[from.toString()];
+    if (inviterOcc == null) {
+      _bounceMessageError(msg, from, 'not-acceptable', 'modify', deliver);
+      return;
+    }
+    final inviterAff =
+        room.affiliations[inviterBare] ?? MucAffiliation.none;
+    final inviterIsAdmin = inviterAff == MucAffiliation.owner ||
+        inviterAff == MucAffiliation.admin;
+    // Members-only: only admins/owners may invite, and the invitee is
+    // auto-added to the member list.
+    if (room.config.membersOnly) {
+      if (!inviterIsAdmin) {
+        _bounceMessageError(msg, from, 'forbidden', 'auth', deliver);
+        return;
+      }
+      final inviteeBare = parseJid(inviteeStr).bare().toString();
+      final cur = room.affiliations[inviteeBare];
+      if (cur == null || cur == MucAffiliation.none) {
+        room.affiliations[inviteeBare] = MucAffiliation.member;
+      }
+    }
+
+    final reason = invite.getChildText('reason');
+    final out = Element('message', {
+      'from': roomBare,
+      'to': inviteeStr,
+    });
+    final x = out.c('x', {'xmlns': nsMucUser});
+    final inv = x.c('invite', {'from': inviterBare});
+    if (reason != null && reason.isNotEmpty) {
+      inv.c('reason').t(reason);
+    }
+    if (room.config.password != null) {
+      x.c('password').t(room.config.password!);
+    }
+    // XEP-0249 direct-invitation hint as a courtesy.
+    out.c('x', {
+      'xmlns': nsXConference,
+      'jid': roomBare,
+      if (room.config.password != null) 'password': room.config.password!,
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
+    });
+    final bodyText =
+        '$inviterBare has invited you to the room $roomBare'
+        '${reason != null && reason.isNotEmpty ? ' ($reason)' : ''}';
+    out.c('body').t(bodyText);
+    deliver(parseJid(inviteeStr), out);
+  }
+
+  void _handleDecline(
+    Element msg,
+    JID from,
+    JID toJid,
+    Element decline,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _bounceMessageError(msg, from, 'item-not-found', 'cancel', deliver);
+      return;
+    }
+    final targetStr = decline.attrs['to'];
+    if (targetStr == null || targetStr.isEmpty) {
+      _bounceMessageError(msg, from, 'bad-request', 'modify', deliver);
+      return;
+    }
+    final reason = decline.getChildText('reason');
+    final out = Element('message', {
+      'from': roomBare,
+      'to': targetStr,
+    });
+    final x = out.c('x', {'xmlns': nsMucUser});
+    final dec = x.c('decline', {'from': from.bare().toString()});
+    if (reason != null && reason.isNotEmpty) {
+      dec.c('reason').t(reason);
+    }
+    deliver(parseJid(targetStr), out);
+  }
+
+  void _bounceMessageError(
+    Element original,
+    JID from,
+    String condition,
+    String errType,
+    void Function(JID, Element) deliver,
+  ) {
+    final err = Element('message', {
+      'from': original.attrs['to'] ?? '',
+      'to': from.toString(),
+      'type': 'error',
+      if (original.attrs['id'] != null) 'id': original.attrs['id']!,
+    });
+    err.c('error', {'type': errType}).c(condition, {'xmlns': nsStanzas});
+    deliver(from, err);
   }
 
   // ====================================================================
