@@ -1986,6 +1986,7 @@ class Server {
       });
       q.c('feature', {'var': nsMuc});
       q.c('feature', {'var': nsHats});
+      q.c('feature', {'var': nsOccupantId});
     }
     _deliverToJid(requester, reply);
   }

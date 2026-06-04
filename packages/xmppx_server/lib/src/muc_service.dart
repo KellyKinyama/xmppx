@@ -75,6 +75,11 @@ class MucService {
 
   final Map<String, _Room> _rooms = {};
 
+  /// XEP-0421 §4: stable occupant-id registry per room. Survives room
+  /// teardown (non-persistent rooms are destroyed when empty) so a user
+  /// who re-creates / re-joins a room gets the same opaque identifier.
+  final Map<String, Map<String, String>> _stableOccupantIds = {};
+
   /// Pre-register / configure a room before any joiner arrives, or
   /// update an existing room.
   void registerRoom(
@@ -283,7 +288,14 @@ class MucService {
 
     final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
     final role = _initialRoleFor(room, aff);
-    final occupant = _Occupant(nick: nick, fullJid: from)..role = role;
+    // XEP-0421 §4: occupant-id MUST be stable across rejoins for the
+    // same real user (bare JID) within a given room.
+    final ids = _stableOccupantIds.putIfAbsent(roomBare, () => {});
+    final stableId =
+        ids.putIfAbsent(senderBare, _Occupant._genOccupantId);
+    final occupant =
+        _Occupant(nick: nick, fullJid: from, occupantId: stableId)
+          ..role = role;
     room.byNick[nick] = occupant;
     room.byFullJid[from.toString()] = occupant;
 
@@ -1681,8 +1693,11 @@ class _Room {
 }
 
 class _Occupant {
-  _Occupant({required this.nick, required this.fullJid})
-      : occupantId = _genOccupantId();
+  _Occupant({
+    required this.nick,
+    required this.fullJid,
+    String? occupantId,
+  }) : occupantId = occupantId ?? _genOccupantId();
   final String nick;
   final JID fullJid;
   final String occupantId;
