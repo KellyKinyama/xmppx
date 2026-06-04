@@ -367,6 +367,14 @@ class Server {
   /// `<preauth/>` for the issuer; the issuer's server then auto-replies
   /// with `<presence type='subscribed'/>` on the issuer's behalf.
   final Map<String, String> _parsTokens = <String, String>{};
+
+  /// XEP-0455 Service Outage Status. When non-empty, the server appends
+  /// a `<x xmlns='jabber:x:data' type='result'>` form with
+  /// `FORM_TYPE='urn:xmpp:sos:0'` to its disco#info reply. Fields
+  /// follow the spec: severity (list-single), expected_end (text-single,
+  /// dateTime), message (text-multi), plan (text-multi). Managed via
+  /// the admin-only #sos-set / #sos-clear ad-hoc commands.
+  final Map<String, List<String>> _sosFields = <String, List<String>>{};
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -1530,6 +1538,89 @@ class Server {
     return out.toString();
   }
 
+  /// XEP-0455 §3: append the Service Outage Status form to a disco#info
+  /// `<query/>` when at least one field is populated.
+  void _appendSosForm(Element query) {
+    if (_sosFields.isEmpty) return;
+    final hasAny = _sosFields.values.any((v) => v.isNotEmpty);
+    if (!hasAny) return;
+    final x = query.c('x', {'xmlns': nsXData, 'type': 'result'});
+    x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'}).c('value').t(nsSos);
+    final ordered = _sosFields.keys.toList()..sort();
+    for (final v in ordered) {
+      final vs = _sosFields[v] ?? const <String>[];
+      if (vs.isEmpty) continue;
+      final f = x.c('field', {'var': v});
+      for (final val in vs) {
+        f.c('value').t(val);
+      }
+    }
+  }
+
+  /// XEP-0455 admin form: subject, expected_end, plan, severity. On
+  /// submit, the form values replace the current SOS document; clearing
+  /// individual fields by submitting an empty value is supported.
+  AdHocResult _sosSet(Element cmd) {
+    const sosVars = <String>['severity', 'expected_end', 'message', 'plan'];
+    final submit = cmd.getChild('x', nsXData);
+    if (submit == null || submit.attrs['type'] != 'submit') {
+      final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+      form.c('title').t('Setting the Service Outage Status');
+      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t(nsSos);
+      final sev = form.c('field', {
+        'var': 'severity',
+        'type': 'list-single',
+        'label': 'Severity',
+      });
+      for (final s in const ['critical', 'major', 'minor', 'maintenance']) {
+        sev.c('option', {'label': s}).c('value').t(s);
+      }
+      final current = _sosFields['severity']?.firstOrNull;
+      if (current != null) sev.c('value').t(current);
+      final end = form.c('field', {
+        'var': 'expected_end',
+        'type': 'text-single',
+        'label': 'Expected end (ISO-8601 dateTime, e.g. 2026-06-04T18:00Z)',
+      });
+      final endCur = _sosFields['expected_end']?.firstOrNull;
+      if (endCur != null) end.c('value').t(endCur);
+      final msg = form.c('field', {
+        'var': 'message',
+        'type': 'text-multi',
+        'label': 'Outage description',
+      });
+      for (final line in _sosFields['message'] ?? const <String>[]) {
+        msg.c('value').t(line);
+      }
+      final plan = form.c('field', {
+        'var': 'plan',
+        'type': 'text-multi',
+        'label': 'Recovery plan',
+      });
+      for (final line in _sosFields['plan'] ?? const <String>[]) {
+        plan.c('value').t(line);
+      }
+      return AdHocResult.executing(
+          payload: form, defaultAction: 'complete');
+    }
+    final fields = _formFields(submit);
+    for (final v in sosVars) {
+      final vs = fields[v]?.where((s) => s.isNotEmpty).toList();
+      if (vs == null || vs.isEmpty) {
+        _sosFields.remove(v);
+      } else {
+        _sosFields[v] = vs;
+      }
+    }
+    return AdHocResult.completed(
+        noteType: 'info',
+        noteText: _sosFields.values.any((v) => v.isNotEmpty)
+            ? 'outage status set'
+            : 'outage status cleared');
+  }
+
   /// XEP-0157 server-info form. Appended to the server's disco#info
   /// reply when any contact-address field is configured.
   void _appendServerInfoForm(Element query) {
@@ -1579,6 +1670,7 @@ class Server {
       q.c('feature', {'var': f});
     }
     _appendServerInfoForm(q);
+    _appendSosForm(q);
     _deliverToJid(to, iq);
   }
 
@@ -2692,6 +2784,21 @@ class Server {
           adminOnly: true,
           executeStaged: (from, cmd, action, sid) =>
               _shutdownOrRestart(cmd, restart: true),
+        ),
+        AdHocCommand(
+          node: '$nsSos#set',
+          name: 'Set Service Outage Status',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) => _sosSet(cmd),
+        ),
+        AdHocCommand(
+          node: '$nsSos#clear',
+          name: 'Clear Service Outage Status',
+          adminOnly: true,
+          execute: (_, __) {
+            _sosFields.clear();
+            return null;
+          },
         ),
         AdHocCommand(
           node: '$nsAdmin#change-user-password',
