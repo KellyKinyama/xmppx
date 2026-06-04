@@ -27,6 +27,7 @@ const String nsMucOwner = 'http://jabber.org/protocol/muc#owner';
 const String nsMucAdmin = 'http://jabber.org/protocol/muc#admin';
 const String nsMucRoominfo = 'http://jabber.org/protocol/muc#roominfo';
 const String nsMucRoomconfig = 'http://jabber.org/protocol/muc#roomconfig';
+const String nsMucRegister = 'http://jabber.org/protocol/muc#register';
 const String nsPrivate = 'jabber:iq:private';
 const String nsMam = 'urn:xmpp:mam:2';
 const String nsForward = 'urn:xmpp:forward:0';

@@ -129,6 +129,7 @@ class MucService {
     if (r.config.maxMamMessages > 0) {
       q.c('feature', {'var': nsMam});
     }
+    q.c('feature', {'var': nsRegister});
 
     final x = q.c('x', {'xmlns': nsXData, 'type': 'result'});
     _formField(x, 'FORM_TYPE', nsMucRoominfo, hidden: true);
@@ -248,6 +249,14 @@ class MucService {
               roomBare, nick, from, 'conflict', 'cancel', deliver);
           return;
         }
+      }
+      // Reserved-nick collision: if [nick] is reserved by another bare
+      // JID via XEP-0045 §7.10 in-room registration, reject.
+      final reservedOwner = room.reservedNickOwner(nick);
+      if (reservedOwner != null && reservedOwner != senderBare) {
+        _sendPresenceError(
+            roomBare, nick, from, 'conflict', 'cancel', deliver);
+        return;
       }
     }
 
@@ -442,6 +451,11 @@ class MucService {
     final mamQ = iq.getChild('query', nsMam);
     if (mamQ != null) {
       return _handleMamIq(iq, from, toJid, type, id, mamQ, deliver);
+    }
+
+    final regQ = iq.getChild('query', nsRegister);
+    if (regQ != null) {
+      return _handleRegisterIq(iq, from, toJid, type, id, regQ, deliver);
     }
     return false;
   }
@@ -1054,6 +1068,110 @@ class MucService {
   }
 
   // ====================================================================
+  // XEP-0045 §7.10 / XEP-0077 in-room registration
+  // ====================================================================
+
+  bool _handleRegisterIq(
+    Element iq,
+    JID from,
+    JID toJid,
+    String? type,
+    String id,
+    Element query,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final senderBare = from.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+      return true;
+    }
+    final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
+    if (aff == MucAffiliation.outcast) {
+      _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+      return true;
+    }
+
+    if (type == 'get') {
+      _replyRegisterForm(toJid, from, id, room, senderBare, deliver);
+      return true;
+    }
+    if (type != 'set') {
+      _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+      return true;
+    }
+
+    // Unregister: <remove/>.
+    if (query.getChild('remove') != null) {
+      room.reservedNicks.remove(senderBare);
+      // Drop member affiliation (but keep owner/admin if higher).
+      if (room.affiliations[senderBare] == MucAffiliation.member) {
+        room.affiliations.remove(senderBare);
+      }
+      _sendIqResult(toJid, from, id, deliver);
+      return true;
+    }
+
+    // Extract desired nick: prefer data-form muc#register_roomnick,
+    // fall back to legacy <username>.
+    String? nick;
+    final x = query.getChild('x', nsXData);
+    if (x != null) {
+      for (final f in x.getChildren('field')) {
+        if (f.attrs['var'] == 'muc#register_roomnick') {
+          nick = f.getChildText('value');
+        }
+      }
+    }
+    nick ??= query.getChildText('username');
+    if (nick == null || nick.isEmpty) {
+      _sendIqError(toJid, from, id, 'not-acceptable', 'modify', deliver);
+      return true;
+    }
+    final reservedBy = room.reservedNickOwner(nick);
+    if (reservedBy != null && reservedBy != senderBare) {
+      _sendIqError(toJid, from, id, 'conflict', 'cancel', deliver);
+      return true;
+    }
+    room.reservedNicks[senderBare] = nick;
+    if (room.affiliations[senderBare] == null ||
+        room.affiliations[senderBare] == MucAffiliation.none) {
+      room.affiliations[senderBare] = MucAffiliation.member;
+    }
+    _sendIqResult(toJid, from, id, deliver);
+    return true;
+  }
+
+  void _replyRegisterForm(
+    JID toJid,
+    JID from,
+    String id,
+    _Room room,
+    String senderBare,
+    void Function(JID, Element) deliver,
+  ) {
+    final iq = Element('iq', {
+      'from': toJid.bare().toString(),
+      'to': from.toString(),
+      'id': id,
+      'type': 'result',
+    });
+    final q = iq.c('query', {'xmlns': nsRegister});
+    final already = room.reservedNicks[senderBare];
+    if (already != null) {
+      q.c('registered');
+      q.c('username').t(already);
+    }
+    q.c('instructions').t('Reserve a nickname in this room.');
+    final x = q.c('x', {'xmlns': nsXData, 'type': 'form'});
+    _formField(x, 'FORM_TYPE', nsMucRegister, hidden: true);
+    _formField(x, 'muc#register_roomnick', already ?? '',
+        ftype: 'text-single');
+    deliver(from, iq);
+  }
+
+  // ====================================================================
   // Message
   // ====================================================================
 
@@ -1260,6 +1378,17 @@ class _Room {
   final Map<String, _Occupant> byNick = {};
   final Map<String, _Occupant> byFullJid = {};
   final Map<String, String> affiliations = {};
+
+  /// XEP-0045 §7.10 reserved nicknames: bareJid → nick.
+  final Map<String, String> reservedNicks = {};
+
+  /// Reverse lookup: which bareJid owns [nick] (case-sensitive)?
+  String? reservedNickOwner(String nick) {
+    for (final e in reservedNicks.entries) {
+      if (e.value == nick) return e.key;
+    }
+    return null;
+  }
 
   String subject = '';
   String? subjectFrom;
