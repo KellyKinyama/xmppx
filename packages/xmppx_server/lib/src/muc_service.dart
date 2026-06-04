@@ -1360,6 +1360,22 @@ class MucService {
       return;
     }
 
+    // XEP-0085 §5.5: chat-state notifications MUST be preserved when
+    // relaying groupchat. Carry the single permissible state child
+    // (active/composing/paused/inactive/gone) through to occupants.
+    String? chatState;
+    for (final st in const [
+      'active',
+      'composing',
+      'paused',
+      'inactive',
+      'gone',
+    ]) {
+      if (msg.getChild(st, nsChatStates) != null) {
+        chatState = st;
+        break;
+      }
+    }
     for (final o in room.byNick.values) {
       final m = Element('message', {
         'from': '$roomBare/${occupant.nick}',
@@ -1367,6 +1383,7 @@ class MucService {
         'type': 'groupchat',
       });
       if (body != null) m.c('body').t(body);
+      if (chatState != null) m.c(chatState, {'xmlns': nsChatStates});
       m.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
       deliver(o.fullJid, m);
     }
