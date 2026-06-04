@@ -42,19 +42,70 @@ class BobBlob {
   final int? maxAge;
 }
 
-/// XEP-0050 Ad-Hoc Command. A simple, single-step command identified
-/// by [node]. [execute] receives the requester JID and the raw
-/// `<command/>` element (which may carry a `<x type='submit'/>` form)
-/// and returns an optional payload `Element` to attach to the reply.
+/// XEP-0050 Ad-Hoc Command. Identified by [node]. Most commands are
+/// single-step: supply [execute], return an optional payload, the
+/// server replies `status='completed'`. Multi-stage commands supply
+/// [executeStaged] instead and return an [AdHocResult]; the server
+/// then mints a `sessionid` on the first stage and threads it through
+/// subsequent IQs (action='next'/'prev'/'complete'/'cancel') so the
+/// handler can drive a wizard.
 class AdHocCommand {
   const AdHocCommand({
     required this.node,
     required this.name,
-    required this.execute,
-  });
+    this.execute,
+    this.executeStaged,
+  }) : assert(
+         execute != null || executeStaged != null,
+         'AdHocCommand needs either execute or executeStaged',
+       );
   final String node;
   final String name;
-  final Element? Function(JID requester, Element command) execute;
+  final Element? Function(JID requester, Element command)? execute;
+  final AdHocResult Function(
+    JID requester,
+    Element command,
+    String? action,
+    String? sessionId,
+  )? executeStaged;
+}
+
+/// XEP-0050 multi-stage result. Use [AdHocResult.executing] to keep
+/// the session alive and instruct the client which actions are valid
+/// next (`actions` defaults to `['complete']`). Use
+/// [AdHocResult.completed] for the final stage. Use
+/// [AdHocResult.canceled] when the user aborts.
+class AdHocResult {
+  AdHocResult.executing({
+    this.payload,
+    this.noteType,
+    this.noteText,
+    this.actions = const ['complete'],
+    this.defaultAction = 'next',
+  }) : status = 'executing';
+  AdHocResult.completed({this.payload, this.noteType, this.noteText})
+    : status = 'completed',
+      actions = const [],
+      defaultAction = null;
+  AdHocResult.canceled({this.noteType, this.noteText})
+    : status = 'canceled',
+      payload = null,
+      actions = const [],
+      defaultAction = null;
+  final String status;
+  final Element? payload;
+  final String? noteType;
+  final String? noteText;
+  final List<String> actions;
+  final String? defaultAction;
+}
+
+class _AdHocSession {
+  _AdHocSession({required this.node, required this.requester})
+    : createdAt = DateTime.now();
+  final String node;
+  final String requester;
+  final DateTime createdAt;
 }
 
 /// Minimal XMPP server: listens on a TCP port, accepts client streams,
@@ -248,6 +299,8 @@ class Server {
 
   /// XEP-0050 Ad-Hoc Commands keyed by node.
   final Map<String, AdHocCommand> _adHocCommands;
+  final Map<String, _AdHocSession> _adHocSessions = {};
+  int _adHocSessionSeq = 0;
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -2070,9 +2123,14 @@ class Server {
     _deliverToJid(to, iq);
   }
 
-  /// XEP-0050 single-step command runner. Looks up [cmd]'s `node`,
-  /// runs the registered handler, and replies `status='completed'`
-  /// with any returned payload. Unknown node → item-not-found.
+  /// XEP-0050 command runner. Single-step handlers ([AdHocCommand.execute])
+  /// always reply `status='completed'`. Multi-stage handlers
+  /// ([AdHocCommand.executeStaged]) drive a wizard: the server mints
+  /// a `sessionid` on the first execute, threads it (and the client's
+  /// `action`) through subsequent IQs, and emits `<actions/>` listing
+  /// the next allowed moves until the handler returns
+  /// `completed`/`canceled`. `action='cancel'` is handled by the
+  /// server itself for any active session (no handler dispatch).
   void _runAdHocCommand(JID from, String id, Element cmd) {
     final node = cmd.attrs['node'];
     final handler = node == null ? null : _adHocCommands[node];
@@ -2080,9 +2138,99 @@ class Server {
       _replyIqError(from, id, 'item-not-found', 'cancel');
       return;
     }
+    final sessionId = cmd.attrs['sessionid'];
+    final action = cmd.attrs['action'];
+    final fromBare = from.bare().toString();
+
+    // Staged path.
+    final staged = handler.executeStaged;
+    if (staged != null) {
+      _AdHocSession? session;
+      String? sid = sessionId;
+      if (sid != null && sid.isNotEmpty) {
+        session = _adHocSessions[sid];
+        if (session == null ||
+            session.node != node ||
+            session.requester != fromBare) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+      }
+
+      // Server-handled cancel: tear the session down, ack, do not
+      // dispatch to the handler.
+      if (action == 'cancel') {
+        if (sid != null) _adHocSessions.remove(sid);
+        final reply = Element('iq', {
+          'type': 'result',
+          'id': id,
+          'from': domain,
+          'to': from.toString(),
+        });
+        reply.c('command', {
+          'xmlns': nsCommands,
+          'node': node!,
+          if (sid != null) 'sessionid': sid,
+          'status': 'canceled',
+        });
+        _deliverToJid(from, reply);
+        return;
+      }
+
+      // First stage: mint a session id.
+      if (sid == null || sid.isEmpty) {
+        sid = 'adhoc-${++_adHocSessionSeq}-'
+            '${DateTime.now().microsecondsSinceEpoch}';
+        session = _AdHocSession(node: node!, requester: fromBare);
+        _adHocSessions[sid] = session;
+      }
+
+      AdHocResult result;
+      try {
+        result = staged(from, cmd, action, sid);
+      } catch (_) {
+        _adHocSessions.remove(sid);
+        _replyIqError(from, id, 'internal-server-error', 'wait');
+        return;
+      }
+
+      // Terminal: drop the session.
+      if (result.status != 'executing') {
+        _adHocSessions.remove(sid);
+      }
+
+      final reply = Element('iq', {
+        'type': 'result',
+        'id': id,
+        'from': domain,
+        'to': from.toString(),
+      });
+      final c = reply.c('command', {
+        'xmlns': nsCommands,
+        'node': node!,
+        'sessionid': sid,
+        'status': result.status,
+      });
+      if (result.status == 'executing' && result.actions.isNotEmpty) {
+        final acts = c.c('actions', {
+          if (result.defaultAction != null) 'execute': result.defaultAction!,
+        });
+        for (final a in result.actions) {
+          acts.c(a);
+        }
+      }
+      if (result.noteType != null && result.noteText != null) {
+        c.c('note', {'type': result.noteType!}).t(result.noteText!);
+      }
+      if (result.payload != null) c.appendChild(result.payload!);
+      _deliverToJid(from, reply);
+      return;
+    }
+
+    // Single-step path (legacy).
     Element? payload;
     try {
-      payload = handler.execute(from, cmd);
+      payload = handler.execute!(from, cmd);
     } catch (_) {
       _replyIqError(from, id, 'internal-server-error', 'wait');
       return;
@@ -2097,7 +2245,7 @@ class Server {
       'xmlns': nsCommands,
       'node': node!,
       'status': 'completed',
-      if (cmd.attrs['sessionid'] != null) 'sessionid': cmd.attrs['sessionid']!,
+      if (sessionId != null) 'sessionid': sessionId,
     });
     if (payload != null) c.appendChild(payload);
     _deliverToJid(from, reply);
