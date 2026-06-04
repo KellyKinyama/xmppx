@@ -39,6 +39,7 @@ class MucRoomConfig {
     this.isPublic = true,
     this.changeSubjectByAll = true,
     this.maxHistoryMessages = 20,
+    this.maxMamMessages = 1000,
   });
 
   String name;
@@ -49,6 +50,10 @@ class MucRoomConfig {
   bool isPublic;
   bool changeSubjectByAll;
   int maxHistoryMessages;
+
+  /// XEP-0313 (MAM) per-room archive ring buffer size. Set to 0 to
+  /// disable archiving for the room.
+  int maxMamMessages;
 }
 
 /// XEP-0045 (Multi-User Chat) service.
@@ -121,6 +126,9 @@ class MucService {
       'var': r.config.membersOnly ? 'muc_membersonly' : 'muc_open',
     });
     q.c('feature', {'var': nsOccupantId});
+    if (r.config.maxMamMessages > 0) {
+      q.c('feature', {'var': nsMam});
+    }
 
     final x = q.c('x', {'xmlns': nsXData, 'type': 'result'});
     _formField(x, 'FORM_TYPE', nsMucRoominfo, hidden: true);
@@ -429,6 +437,11 @@ class MucService {
     final adminQ = iq.getChild('query', nsMucAdmin);
     if (adminQ != null) {
       return _handleAdminIq(iq, from, toJid, type, id, adminQ, deliver);
+    }
+
+    final mamQ = iq.getChild('query', nsMam);
+    if (mamQ != null) {
+      return _handleMamIq(iq, from, toJid, type, id, mamQ, deliver);
     }
     return false;
   }
@@ -864,6 +877,183 @@ class MucService {
   }
 
   // ====================================================================
+  // MAM (XEP-0313 v2 for MUC)
+  // ====================================================================
+
+  bool _handleMamIq(
+    Element iq,
+    JID from,
+    JID toJid,
+    String? type,
+    String id,
+    Element query,
+    void Function(JID, Element) deliver,
+  ) {
+    if (type != 'set') {
+      _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+      return true;
+    }
+    final roomBare = toJid.bare().toString();
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _sendIqError(toJid, from, id, 'item-not-found', 'cancel', deliver);
+      return true;
+    }
+    if (room.config.maxMamMessages <= 0) {
+      _sendIqError(
+          toJid, from, id, 'feature-not-implemented', 'cancel', deliver);
+      return true;
+    }
+    // Only current occupants may query the room archive.
+    if (room.byFullJid[from.toString()] == null) {
+      _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+      return true;
+    }
+
+    final queryId = query.attrs['queryid'];
+    String? withBare;
+    DateTime? startTime;
+    DateTime? endTime;
+    final x = query.getChild('x', nsXData) ?? query.getChild('x');
+    if (x != null) {
+      String? formType;
+      for (final f in x.getChildren('field')) {
+        final v = f.attrs['var'];
+        final val = f.getChildText('value');
+        switch (v) {
+          case 'FORM_TYPE':
+            formType = val;
+          case 'with':
+            if (val != null && val.isNotEmpty) {
+              withBare = parseJid(val).bare().toString();
+            }
+          case 'start':
+            if (val != null && val.isNotEmpty) {
+              startTime = DateTime.tryParse(val)?.toUtc();
+              if (startTime == null) {
+                _sendIqError(
+                    toJid, from, id, 'bad-request', 'modify', deliver);
+                return true;
+              }
+            }
+          case 'end':
+            if (val != null && val.isNotEmpty) {
+              endTime = DateTime.tryParse(val)?.toUtc();
+              if (endTime == null) {
+                _sendIqError(
+                    toJid, from, id, 'bad-request', 'modify', deliver);
+                return true;
+              }
+            }
+        }
+      }
+      if (formType != null && formType != nsMam) {
+        _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
+        return true;
+      }
+    }
+
+    var all = room.mamArchive.toList(growable: false);
+    if (withBare != null) {
+      final w = withBare;
+      all = all.where((e) => e.senderBare == w).toList(growable: false);
+    }
+    if (startTime != null) {
+      final s = startTime;
+      all = all.where((e) => !e.at.isBefore(s)).toList(growable: false);
+    }
+    if (endTime != null) {
+      final e0 = endTime;
+      all = all.where((e) => !e.at.isAfter(e0)).toList(growable: false);
+    }
+    final total = all.length;
+
+    final rsm = query.getChild('set', nsRsm);
+    int? max;
+    String? after;
+    Element? beforeEl;
+    int? indexStart;
+    if (rsm != null) {
+      final m = rsm.getChildText('max');
+      if (m != null) max = int.tryParse(m);
+      after = rsm.getChildText('after');
+      beforeEl = rsm.getChild('before');
+      final idx = rsm.getChildText('index');
+      if (idx != null) indexStart = int.tryParse(idx);
+    }
+    int start;
+    if (after != null && after.isNotEmpty) {
+      final idx = all.indexWhere((e) => e.id == after);
+      start = idx < 0 ? total : idx + 1;
+    } else if (beforeEl != null) {
+      final bid = beforeEl.text;
+      if (bid.isEmpty) {
+        start = max == null ? 0 : (total - max).clamp(0, total);
+      } else {
+        final idx = all.indexWhere((e) => e.id == bid);
+        final end = idx < 0 ? total : idx;
+        start = max == null ? 0 : (end - max).clamp(0, end);
+      }
+    } else if (indexStart != null) {
+      start = indexStart.clamp(0, total);
+    } else {
+      start = 0;
+    }
+    final end = max == null ? total : (start + max).clamp(0, total);
+    final page = all.sublist(start, end);
+
+    for (final entry in page) {
+      final m = Element('message', {
+        'from': roomBare,
+        'to': from.toString(),
+      });
+      final result = m.c('result', {'xmlns': nsMam, 'id': entry.id});
+      if (queryId != null) result.attrs['queryid'] = queryId;
+      final fwd = result.c('forwarded', {'xmlns': nsForward});
+      fwd.c('delay', {
+        'xmlns': nsOfflineDelay,
+        'stamp': entry.at.toIso8601String(),
+      });
+      final inner = _deepClone(entry.stanza);
+      inner.attrs['xmlns'] = 'jabber:client';
+      fwd.appendChild(inner);
+      deliver(from, m);
+    }
+    final fin = Element('iq', {
+      'from': roomBare,
+      'to': from.toString(),
+      'id': id,
+      'type': 'result',
+    });
+    final complete = end >= total;
+    final fEl = fin.c('fin', {
+      'xmlns': nsMam,
+      'complete': complete ? 'true' : 'false',
+    });
+    if (queryId != null) fEl.attrs['queryid'] = queryId;
+    final setEl = fEl.c('set', {'xmlns': nsRsm});
+    if (page.isNotEmpty) {
+      setEl.c('first', {'index': '$start'}).t(page.first.id);
+      setEl.c('last').t(page.last.id);
+    }
+    setEl.c('count').t('$total');
+    deliver(from, fin);
+    return true;
+  }
+
+  static Element _deepClone(Element src) {
+    final el = Element(src.name, Map.of(src.attrs));
+    for (final c in src.children) {
+      if (c is Element) {
+        el.appendChild(_deepClone(c));
+      } else if (c is String) {
+        el.t(c);
+      }
+    }
+    return el;
+  }
+
+  // ====================================================================
   // Message
   // ====================================================================
 
@@ -930,6 +1120,21 @@ class MucService {
         nick: occupant.nick,
         body: body,
         occupantId: occupant.occupantId,
+      );
+    }
+    if (room.config.maxMamMessages > 0 && body != null) {
+      // Archive the canonical broadcast form (from = room/nick), so a
+      // later MAM query sees what an occupant would have seen.
+      final archived = Element('message', {
+        'from': '$roomBare/${occupant.nick}',
+        'type': 'groupchat',
+      });
+      archived.c('body').t(body);
+      archived.c('occupant-id',
+          {'xmlns': nsOccupantId, 'id': occupant.occupantId});
+      room.pushMam(
+        senderBare: senderBare,
+        stanza: archived,
       );
     }
   }
@@ -1062,6 +1267,25 @@ class _Room {
 
   final List<_Archived> history = [];
 
+  final List<_MucMamEntry> mamArchive = [];
+  int _mamSeq = 0;
+
+  void pushMam({
+    required String senderBare,
+    required Element stanza,
+  }) {
+    final id = 'mucmam-${++_mamSeq}';
+    mamArchive.add(_MucMamEntry(
+      id: id,
+      at: DateTime.now().toUtc(),
+      senderBare: senderBare,
+      stanza: stanza,
+    ));
+    while (mamArchive.length > config.maxMamMessages) {
+      mamArchive.removeAt(0);
+    }
+  }
+
   void pushHistory({
     required String nick,
     String? body,
@@ -1105,4 +1329,17 @@ class _Archived {
   final String nick;
   final String? body;
   final String occupantId;
+}
+
+class _MucMamEntry {
+  _MucMamEntry({
+    required this.id,
+    required this.at,
+    required this.senderBare,
+    required this.stanza,
+  });
+  final String id;
+  final DateTime at;
+  final String senderBare;
+  final Element stanza;
 }
