@@ -1231,6 +1231,53 @@ class MucService {
   // Message
   // ====================================================================
 
+  // ====================================================================
+  // XEP-0045 §7.5 private messages
+  // ====================================================================
+
+  void _handlePrivateMessage(
+    Element msg,
+    JID from,
+    JID toJid,
+    void Function(JID, Element) deliver,
+  ) {
+    final roomBare = toJid.bare().toString();
+    final targetNick = toJid.resource;
+    final room = _rooms[roomBare];
+    if (room == null) {
+      _bounceMessageError(msg, from, 'item-not-found', 'cancel', deliver);
+      return;
+    }
+    final senderOcc = room.byFullJid[from.toString()];
+    if (senderOcc == null) {
+      _bounceMessageError(msg, from, 'not-acceptable', 'modify', deliver);
+      return;
+    }
+    final targetOcc = room.byNick[targetNick];
+    if (targetOcc == null) {
+      _bounceMessageError(msg, from, 'item-not-found', 'cancel', deliver);
+      return;
+    }
+    // Clone the original (preserving body, chat states, etc.), then
+    // rewrite the address triple and tag with an empty muc#user marker
+    // so the recipient can distinguish a MUC PM from a bare 1:1 chat.
+    final out = _deepClone(msg);
+    out.attrs['from'] = '$roomBare/${senderOcc.nick}';
+    out.attrs['to'] = targetOcc.fullJid.toString();
+    if (out.attrs['type'] == null) {
+      out.attrs['type'] = 'chat';
+    }
+    if (out.getChild('x', nsMucUser) == null) {
+      out.c('x', {'xmlns': nsMucUser});
+    }
+    // Stamp occupant-id of the sender (XEP-0421) for tamper-resistant ID.
+    if (out.getChild('occupant-id', nsOccupantId) == null) {
+      out.c('occupant-id',
+          {'xmlns': nsOccupantId, 'id': senderOcc.occupantId});
+    }
+    deliver(targetOcc.fullJid, out);
+  }
+
   void _handleMessage(
     Element msg,
     JID from,
@@ -1238,6 +1285,12 @@ class MucService {
     void Function(JID, Element) deliver,
   ) {
     final type = msg.attrs['type'];
+
+    // XEP-0045 §7.5: private messages addressed to room@conf/nick.
+    if (toJid.resource.isNotEmpty && type != 'groupchat') {
+      _handlePrivateMessage(msg, from, toJid, deliver);
+      return;
+    }
 
     // XEP-0045 §7.8: mediated invitations / declines.
     final mucUserX = msg.getChild('x', nsMucUser);
