@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:xmppx_connection/xmppx_connection.dart';
@@ -750,6 +751,11 @@ class Server {
           final dit = stanza.getChild('query', nsDiscoItems);
           if (dit != null) {
             _replyMucDiscoItems(from, stanza, toJid);
+            return;
+          }
+          if (toJid.local.isEmpty &&
+              stanza.getChild('unique', nsMucUnique) != null) {
+            _replyMucUnique(from, stanza, toJid);
             return;
           }
         }
@@ -2344,6 +2350,7 @@ class Server {
         'name': 'Chatrooms',
       });
       q.c('feature', {'var': nsMuc});
+      q.c('feature', {'var': nsMucUnique});
       q.c('feature', {'var': nsDiscoInfo});
       q.c('feature', {'var': nsDiscoItems});
     } else {
@@ -2360,8 +2367,27 @@ class Server {
     _deliverToJid(requester, reply);
   }
 
-  void _replyMucDiscoItems(JID requester, Element iq, JID target) {
+  static final Random _mucUniqueRng = Random.secure();
+
+  /// XEP-0307 §3: reply to `<unique/>` IQ on the MUC service with a
+  /// globally unique room localpart suggestion.
+  void _replyMucUnique(JID requester, Element iq, JID target) {
     final id = iq.attrs['id'] ?? '';
+    final bytes = List<int>.generate(16, (_) => _mucUniqueRng.nextInt(256));
+    final name = bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': target.toString(),
+      'to': requester.toString(),
+    });
+    reply.c('unique', {'xmlns': nsMucUnique}).t(name);
+    _deliverToJid(requester, reply);
+  }
+
+  void _replyMucDiscoItems(JID requester, Element iq, JID target) {    final id = iq.attrs['id'] ?? '';
     final muc = mucService!;
     final reply = Element('iq', {
       'type': 'result',
