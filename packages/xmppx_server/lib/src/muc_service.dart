@@ -1621,7 +1621,8 @@ class MucService {
         occupantId: occupant.occupantId,
       );
     }
-    if (room.config.maxMamMessages > 0 && body != null) {
+    if (room.config.maxMamMessages > 0 &&
+        (body != null || msg.getChild('apply-to', nsFasten) != null)) {
       // Archive the canonical broadcast form (from = room/nick), so a
       // later MAM query sees what an occupant would have seen.
       final archived = _cloneMessageForReflection(

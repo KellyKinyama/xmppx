@@ -419,6 +419,7 @@ class Server {
     '$nsUserLocation+notify',
     nsNotificationSettings,
     '$nsNotificationSettings+notify',
+    nsFasten,
     if (inBandRegistration) nsRegister,
   ];
 
@@ -3046,8 +3047,13 @@ class Server {
   void _archiveMessage(Element msg, String fromBare, String toBare) {
     // Skip empty receipts/chat-state pings unless an explicit XEP-0334
     // <store/> hint forces archiving (XEP-0444 reactions, XEP-0424
-    // retract, etc.).
-    if (msg.getChildText('body') == null && !_hasHint(msg, 'store')) return;
+    // retract, etc.). A XEP-0470 <apply-to/> fastening also forces
+    // archiving so MAM queries can join fastenings to their target.
+    if (msg.getChildText('body') == null &&
+        !_hasHint(msg, 'store') &&
+        msg.getChild('apply-to', nsFasten) == null) {
+      return;
+    }
     String? sid;
     for (final c in msg.childElements) {
       if (c.name == 'stanza-id' &&
