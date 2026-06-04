@@ -1489,31 +1489,19 @@ class MucService {
       return;
     }
 
-    // XEP-0085 §5.5: chat-state notifications MUST be preserved when
-    // relaying groupchat. Carry the single permissible state child
-    // (active/composing/paused/inactive/gone) through to occupants.
-    String? chatState;
-    for (final st in const [
-      'active',
-      'composing',
-      'paused',
-      'inactive',
-      'gone',
-    ]) {
-      if (msg.getChild(st, nsChatStates) != null) {
-        chatState = st;
-        break;
-      }
-    }
+    // XEP-0085 chat-state notifications, XEP-0359 origin-id/stanza-id,
+    // XEP-0428 fallback, XEP-0461 reply, XEP-0424 retract, XEP-0444
+    // reactions and any other client-attached payloads are preserved
+    // verbatim by [_cloneMessageForReflection]; only a client-supplied
+    // <occupant-id/> (XEP-0421 §4) is stripped and replaced with our
+    // server-stamped value to prevent occupant-id spoofing.
     for (final o in room.byNick.values) {
-      final m = Element('message', {
-        'from': '$roomBare/${occupant.nick}',
-        'to': o.fullJid.toString(),
-        'type': 'groupchat',
-      });
-      if (body != null) m.c('body').t(body);
-      if (chatState != null) m.c(chatState, {'xmlns': nsChatStates});
-      m.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupant.occupantId});
+      final m = _cloneMessageForReflection(
+        msg,
+        from: '$roomBare/${occupant.nick}',
+        to: o.fullJid.toString(),
+        occupantId: occupant.occupantId,
+      );
       deliver(o.fullJid, m);
     }
     if (room.config.maxHistoryMessages > 0) {
@@ -1526,13 +1514,12 @@ class MucService {
     if (room.config.maxMamMessages > 0 && body != null) {
       // Archive the canonical broadcast form (from = room/nick), so a
       // later MAM query sees what an occupant would have seen.
-      final archived = Element('message', {
-        'from': '$roomBare/${occupant.nick}',
-        'type': 'groupchat',
-      });
-      archived.c('body').t(body);
-      archived.c('occupant-id',
-          {'xmlns': nsOccupantId, 'id': occupant.occupantId});
+      final archived = _cloneMessageForReflection(
+        msg,
+        from: '$roomBare/${occupant.nick}',
+        to: null,
+        occupantId: occupant.occupantId,
+      );
       room.pushMam(
         senderBare: senderBare,
         stanza: archived,
@@ -1730,6 +1717,40 @@ class MucService {
       if (entry.title != null) attrs['title'] = entry.title!;
       h.c('hat', attrs);
     }
+  }
+
+  /// Build a groupchat reflection of [src] with `from`/`to` rewritten and
+  /// the server's `<occupant-id/>` (XEP-0421) replacing whatever the
+  /// sender attached. All other children — body, chat-state, origin-id,
+  /// stanza-id, fallback, reply, retract, reactions, custom payloads —
+  /// are preserved verbatim so receivers see exactly what the author
+  /// composed. Used both for live broadcast and for the MAM-archived
+  /// canonical form (call with `to: null`).
+  Element _cloneMessageForReflection(
+    Element src, {
+    required String from,
+    required String? to,
+    required String occupantId,
+  }) {
+    final attrs = <String, String>{
+      'from': from,
+      'type': 'groupchat',
+    };
+    if (to != null) attrs['to'] = to;
+    if (src.attrs['id'] != null) attrs['id'] = src.attrs['id']!;
+    final out = Element('message', attrs);
+    for (final c in src.children) {
+      if (c is Element) {
+        // Strip XEP-0421 client-set <occupant-id/> to prevent spoofing;
+        // we stamp our own canonical id below.
+        if (c.name == 'occupant-id' && c.getNS() == nsOccupantId) continue;
+        out.appendChild(_deepClone(c));
+      } else if (c is String) {
+        out.t(c);
+      }
+    }
+    out.c('occupant-id', {'xmlns': nsOccupantId, 'id': occupantId});
+    return out;
   }
 
   void _formField(
