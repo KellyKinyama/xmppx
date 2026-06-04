@@ -24,6 +24,7 @@ import 'remote_router.dart';
 import 'roster_store.dart';
 import 'server_stream.dart';
 import 'shared_roster_store.dart';
+import 'socks5_proxy.dart';
 import 'user_store.dart';
 import 'vcard_store.dart';
 import 'xmpp_component.dart';
@@ -140,6 +141,7 @@ class Server {
     BlockStore? blockStore,
     PendingSubscriptionsStore? pendingSubscriptionsStore,
     MucService? mucService,
+    Socks5ProxyService? socks5Proxy,
     List<XmppComponent>? components,
     SharedRosterStore? sharedRoster,
     SecurityContext? tlsContext,
@@ -181,6 +183,7 @@ class Server {
        pendingSubscriptionsStore = pendingSubscriptionsStore ??
            PendingSubscriptionsStore.inMemory(),
        mucService = mucService,
+       socks5Proxy = socks5Proxy,
        _components = {
          for (final c in components ?? const <XmppComponent>[]) c.host: c,
        },
@@ -222,6 +225,12 @@ class Server {
   final BlockStore blockStore;
   final PendingSubscriptionsStore pendingSubscriptionsStore;
   final MucService? mucService;
+
+  /// XEP-0065 SOCKS5 Bytestreams proxy (optional). When provided, the
+  /// server routes stanzas addressed to its [Socks5ProxyService.host]
+  /// subdomain into the proxy and advertises it on the parent
+  /// disco#items reply.
+  final Socks5ProxyService? socks5Proxy;
   final Map<String, XmppComponent> _components;
 
   /// Openfire-style shared roster groups: every member of a group is
@@ -882,6 +891,33 @@ class Server {
     // Generic sub-domain components (XEP-0363 upload, etc.).
     if (to != null && to.isNotEmpty) {
       final toJid = parseJid(to);
+      final proxy = socks5Proxy;
+      if (proxy != null && toJid.domain == proxy.host) {
+        if (stanza.name == 'iq' && stanza.attrs['type'] == 'get') {
+          final di = stanza.getChild('query', nsDiscoInfo);
+          if (di != null) {
+            _replySocks5DiscoInfo(from, stanza);
+            return;
+          }
+          final dit = stanza.getChild('query', nsDiscoItems);
+          if (dit != null) {
+            _replyEmptyDiscoItems(from, stanza);
+            return;
+          }
+        }
+        if (proxy.dispatch(stanza, from, _deliverToJid)) return;
+        if (stanza.name == 'iq') {
+          _replyIqError(
+            from,
+            stanza.attrs['id'] ?? '',
+            'service-unavailable',
+            'cancel',
+          );
+        } else {
+          events.emit('drop', stanza);
+        }
+        return;
+      }
       final comp = _components[toJid.domain];
       if (comp != null) {
         if (stanza.name == 'iq' && stanza.attrs['type'] == 'get') {
@@ -2469,6 +2505,10 @@ class Server {
       if (muc != null) {
         q.c('item', {'jid': muc.host, 'name': 'Chatrooms'});
       }
+      final proxy = socks5Proxy;
+      if (proxy != null) {
+        q.c('item', {'jid': proxy.host, 'name': 'SOCKS5 Bytestreams'});
+      }
       for (final c in _components.values) {
         q.c('item', {'jid': c.host});
       }
@@ -3708,6 +3748,41 @@ class Server {
       'type': 'result',
       'id': id,
       'from': comp.host,
+      'to': requester.toString(),
+    });
+    reply.c('query', {'xmlns': nsDiscoItems});
+    _deliverToJid(requester, reply);
+  }
+
+  /// XEP-0065 §4: identity = `proxy/bytestreams`; advertise the
+  /// bytestreams feature so initiators can discover the proxy.
+  void _replySocks5DiscoInfo(JID requester, Element iq) {
+    final id = iq.attrs['id'] ?? '';
+    final proxy = socks5Proxy!;
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': proxy.host,
+      'to': requester.toString(),
+    });
+    final q = reply.c('query', {'xmlns': nsDiscoInfo});
+    q.c('identity', {
+      'category': 'proxy',
+      'type': 'bytestreams',
+      'name': 'SOCKS5 Bytestreams',
+    });
+    q.c('feature', {'var': nsDiscoInfo});
+    q.c('feature', {'var': nsBytestreams});
+    _deliverToJid(requester, reply);
+  }
+
+  void _replyEmptyDiscoItems(JID requester, Element iq) {
+    final id = iq.attrs['id'] ?? '';
+    final from = iq.attrs['to'] ?? domain;
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': from,
       'to': requester.toString(),
     });
     reply.c('query', {'xmlns': nsDiscoItems});
