@@ -2304,7 +2304,195 @@ class Server {
             return x;
           },
         ),
+        AdHocCommand(
+          node: '$nsAdmin#add-user',
+          name: 'Add User',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Adding a User');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjid',
+                'type': 'jid-single',
+                'label': 'The account to be created',
+              }).c('required');
+              form.c('field', {
+                'var': 'password',
+                'type': 'text-private',
+                'label': 'The password for this account',
+              }).c('required');
+              form.c('field', {
+                'var': 'password-verify',
+                'type': 'text-private',
+                'label': 'Retype password',
+              });
+              form.c('field', {
+                'var': 'email',
+                'type': 'text-single',
+                'label': 'Email address',
+              });
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final fields = _formFields(submit);
+            final jidStr = fields['accountjid']?.firstOrNull ?? '';
+            final pass = fields['password']?.firstOrNull ?? '';
+            final verify = fields['password-verify']?.firstOrNull;
+            if (jidStr.isEmpty || pass.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'accountjid and password are required');
+            }
+            if (verify != null && verify.isNotEmpty && verify != pass) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'passwords do not match');
+            }
+            final JID newJid;
+            try {
+              newJid = parseJid(jidStr);
+            } catch (_) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'invalid accountjid');
+            }
+            if (newJid.domain != domain) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'accountjid must be on $domain');
+            }
+            if (!userStore.register(newJid.local, pass)) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'account already exists');
+            }
+            return AdHocResult.completed(
+                noteType: 'info',
+                noteText: 'created ${newJid.bare()}');
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#delete-user',
+          name: 'Delete User',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Deleting a User');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjids',
+                'type': 'jid-multi',
+                'label': 'The accounts to be deleted',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final jids = _formFields(submit)['accountjids'] ?? const <String>[];
+            if (jids.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'no accountjids supplied');
+            }
+            final removed = <String>[];
+            final skipped = <String>[];
+            for (final j in jids) {
+              try {
+                final pj = parseJid(j);
+                if (pj.domain != domain) {
+                  skipped.add(j);
+                  continue;
+                }
+                _endSessionsFor(pj.bare(), 'system-shutdown');
+                if (userStore.deleteUser(pj.local)) {
+                  removed.add(pj.bare().toString());
+                } else {
+                  skipped.add(j);
+                }
+              } catch (_) {
+                skipped.add(j);
+              }
+            }
+            return AdHocResult.completed(
+                noteType: skipped.isEmpty ? 'info' : 'warn',
+                noteText:
+                    'deleted ${removed.length}; skipped ${skipped.length}');
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#end-user-session',
+          name: 'End User Session',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Ending a User Session');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjids',
+                'type': 'jid-multi',
+                'label': 'The accounts whose sessions will end',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final jids = _formFields(submit)['accountjids'] ?? const <String>[];
+            if (jids.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'no accountjids supplied');
+            }
+            var killed = 0;
+            for (final j in jids) {
+              try {
+                final pj = parseJid(j);
+                if (pj.domain != domain) continue;
+                killed += _endSessionsFor(pj.bare(), 'policy-violation');
+              } catch (_) {}
+            }
+            return AdHocResult.completed(
+                noteType: 'info',
+                noteText: 'ended $killed session(s)');
+          },
+        ),
       ];
+
+  /// Extract `<field var='X'><value>...</value>*</field>` entries from
+  /// a submitted XEP-0004 data form into a `var → [values]` map. Empty
+  /// `<value/>` children are dropped.
+  Map<String, List<String>> _formFields(Element submit) {
+    final out = <String, List<String>>{};
+    for (final f in submit.getChildren('field')) {
+      final v = f.attrs['var'];
+      if (v == null) continue;
+      final vals = f
+          .getChildren('value')
+          .map((e) => e.text)
+          .where((s) => s.isNotEmpty)
+          .toList();
+      out[v] = vals;
+    }
+    return out;
+  }
+
+  /// Close every bound stream for [bareJid] with `<stream:error>` carrying
+  /// [condition], returning the number of streams torn down. Used by the
+  /// XEP-0133 delete-user / end-user-session admin commands.
+  int _endSessionsFor(JID bareJid, String condition) {
+    final list = _sessions[bareJid.toString()];
+    if (list == null || list.isEmpty) return 0;
+    final snapshot = List<ServerStream>.from(list);
+    for (final s in snapshot) {
+      unawaited(s.closeWithStreamError(condition));
+    }
+    return snapshot.length;
+  }
 
   /// XEP-0050 command runner. Single-step handlers ([AdHocCommand.execute])
   /// always reply `status='completed'`. Multi-stage handlers
