@@ -2270,16 +2270,17 @@ class Server {
     }
     for (final recipBare in recipients) {
       final list = _sessions[recipBare];
-      if (list == null || list.isEmpty) continue;
+      final remote = clusterRouter;
+      final hasRemote =
+          remote != null && remote.hasRemoteBinding(recipBare);
+      if ((list == null || list.isEmpty) && !hasRemote) continue;
       final msg = Element('message', {
         'from': ownerBare,
         'to': recipBare,
         'type': 'headline',
       });
       msg.c('event', {'xmlns': nsPubsubEvent}).c('delete', {'node': node});
-      for (final s in list) {
-        unawaited(s.deliver(msg));
-      }
+      _deliverToJid(parseJid(recipBare), msg);
     }
   }
 
@@ -2303,7 +2304,10 @@ class Server {
       final last = items.last;
       for (final recipBare in recipients) {
         final list = _sessions[recipBare];
-        if (list == null || list.isEmpty) continue;
+        final remote = clusterRouter;
+        final hasRemote =
+            remote != null && remote.hasRemoteBinding(recipBare);
+        if ((list == null || list.isEmpty) && !hasRemote) continue;
         final msg = Element('message', {
           'from': ownerBare,
           'to': recipBare,
@@ -2313,9 +2317,7 @@ class Server {
         final outItems = event.c('items', {'node': node});
         final ie = outItems.c('item', {'id': last.id});
         ie.appendChild(_cloneElement(last.payload));
-        for (final s in list) {
-          unawaited(s.deliver(msg));
-        }
+        _deliverToJid(parseJid(recipBare), msg);
       }
     }
   }
@@ -2336,7 +2338,10 @@ class Server {
     }
     for (final recipBare in recipients) {
       final list = _sessions[recipBare];
-      if (list == null || list.isEmpty) continue;
+      final remote = clusterRouter;
+      final hasRemote =
+          remote != null && remote.hasRemoteBinding(recipBare);
+      if ((list == null || list.isEmpty) && !hasRemote) continue;
       final msg = Element('message', {
         'from': ownerBare,
         'to': recipBare,
@@ -2346,9 +2351,7 @@ class Server {
       final items = event.c('items', {'node': node});
       final ie = items.c('item', {'id': itemId});
       ie.appendChild(_cloneElement(payload));
-      for (final s in list) {
-        unawaited(s.deliver(msg));
-      }
+      _deliverToJid(parseJid(recipBare), msg);
     }
   }
 
@@ -5099,18 +5102,29 @@ class Server {
 
   void _deliverToJid(JID jid, Element stanza) {
     final list = _sessions[jid.bare().toString()];
-    if (list == null) return;
-    if (jid.resource.isNotEmpty) {
-      for (final s in list) {
-        if (s.boundJid?.resource == jid.resource) {
-          unawaited(s.deliver(stanza));
-          return;
+    if (list != null && list.isNotEmpty) {
+      if (jid.resource.isNotEmpty) {
+        for (final s in list) {
+          if (s.boundJid?.resource == jid.resource) {
+            unawaited(s.deliver(stanza));
+            return;
+          }
         }
+        return;
+      }
+      for (final s in list) {
+        unawaited(s.deliver(stanza));
       }
       return;
     }
-    for (final s in list) {
-      unawaited(s.deliver(stanza));
+    // No local session: try a peer node in the cluster (C104). The
+    // cluster transport targets only peers that have advertised a
+    // binding for this bare JID, so this is a no-op when the recipient
+    // really is offline.
+    final remote = clusterRouter;
+    if (remote != null && remote.hasRemoteBinding(jid.bare().toString())) {
+      if (stanza.attrs['to'] == null) stanza.attrs['to'] = jid.toString();
+      unawaited(remote.deliver(stanza));
     }
   }
 
