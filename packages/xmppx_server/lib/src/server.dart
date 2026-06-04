@@ -2638,6 +2638,20 @@ class Server {
               _editBlockList(cmd, whitelist: true),
         ),
         AdHocCommand(
+          node: '$nsAdmin#shutdown',
+          name: 'Shut Down Service',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) =>
+              _shutdownOrRestart(cmd, restart: false),
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#restart',
+          name: 'Restart Service',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) =>
+              _shutdownOrRestart(cmd, restart: true),
+        ),
+        AdHocCommand(
           node: '$nsAdmin#change-user-password',
           name: 'Change User Password',
           adminOnly: true,
@@ -3094,6 +3108,81 @@ class Server {
     _welcomed.clear();
     return AdHocResult.completed(
         noteType: 'info', noteText: 'welcome message set');
+  }
+
+  /// XEP-0133 §3.1 / §3.2 shared form-render and submit-handler for
+  /// #shutdown and #restart. The 'delay' field is a list-single of
+  /// seconds (per the spec's example values) and 'announcement' is an
+  /// optional headline broadcast before the shutdown fires. If [restart]
+  /// is true, the server emits 'restart' before closing so an embedder
+  /// can relaunch.
+  AdHocResult _shutdownOrRestart(Element cmd, {required bool restart}) {
+    final submit = cmd.getChild('x', nsXData);
+    if (submit == null || submit.attrs['type'] != 'submit') {
+      final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+      form.c('title').t(restart ? 'Restarting the Service' : 'Shutting Down the Service');
+      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t(nsAdmin);
+      final delay = form.c('field', {
+        'var': 'delay',
+        'type': 'list-single',
+        'label': 'Time delay before the action, in seconds',
+      });
+      delay.c('value').t('0');
+      for (final s in const ['0', '30', '60', '90', '120', '180', '240',
+          '300', '600', '900', '1800', '3600']) {
+        delay.c('option', {'label': '${s}s'}).c('value').t(s);
+      }
+      form.c('field', {
+        'var': 'announcement',
+        'type': 'text-multi',
+        'label': 'Announcement (broadcast to all online users)',
+      });
+      return AdHocResult.executing(
+          payload: form, defaultAction: 'complete');
+    }
+    final fields = _formFields(submit);
+    final delaySec = int.tryParse(fields['delay']?.firstOrNull ?? '0') ?? 0;
+    final announcement =
+        (fields['announcement'] ?? const <String>[]).join('\n');
+    if (announcement.isNotEmpty) {
+      final headline = Element('message', {
+        'type': 'headline',
+        'from': domain,
+      });
+      headline.c('subject').t(restart ? 'Server restart' : 'Server shutdown');
+      headline.c('body').t(announcement);
+      for (final entry in _sessions.entries) {
+        for (final s in entry.value) {
+          final j = s.boundJid;
+          if (j == null) continue;
+          final copy = Element('message',
+              Map<String, String>.from(headline.attrs)..['to'] = j.toString());
+          for (final child in headline.children) {
+            if (child is Element) {
+              final ec = Element(child.name, Map<String, String>.from(child.attrs));
+              if (child.text.isNotEmpty) ec.t(child.text);
+              copy.appendChild(ec);
+            }
+          }
+          _deliverToJid(j, copy);
+        }
+      }
+    }
+    Timer(Duration(seconds: delaySec.clamp(0, 3600)), () {
+      if (restart) {
+        events.emit('restart', null);
+      } else {
+        events.emit('shutdown', null);
+      }
+      unawaited(close());
+    });
+    return AdHocResult.completed(
+        noteType: 'info',
+        noteText: restart
+            ? 'restart scheduled in ${delaySec}s'
+            : 'shutdown scheduled in ${delaySec}s');
   }
 
   /// True when [from] is blocked by the current black/white list.
