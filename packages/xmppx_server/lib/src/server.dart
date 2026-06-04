@@ -2789,6 +2789,151 @@ class Server {
             return x;
           },
         ),
+        AdHocCommand(
+          node: '$nsAdmin#disable-user',
+          name: 'Disable a User',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Disabling a User');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjids',
+                'type': 'jid-multi',
+                'label': 'The accounts to be disabled',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final jids =
+                _formFields(submit)['accountjids'] ?? const <String>[];
+            if (jids.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'no accountjids supplied');
+            }
+            final disabled = <String>[];
+            final skipped = <String>[];
+            for (final j in jids) {
+              try {
+                final pj = parseJid(j);
+                if (pj.domain != domain) {
+                  skipped.add(j);
+                  continue;
+                }
+                if (userStore.disableUser(pj.local)) {
+                  _endSessionsFor(pj.bare(), 'policy-violation');
+                  disabled.add(pj.bare().toString());
+                } else {
+                  skipped.add(j);
+                }
+              } catch (_) {
+                skipped.add(j);
+              }
+            }
+            return AdHocResult.completed(
+                noteType: skipped.isEmpty ? 'info' : 'warn',
+                noteText:
+                    'disabled ${disabled.length}; skipped ${skipped.length}');
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#reenable-user',
+          name: 'Re-Enable a User',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Re-Enabling a User');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjids',
+                'type': 'jid-multi',
+                'label': 'The accounts to be re-enabled',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final jids =
+                _formFields(submit)['accountjids'] ?? const <String>[];
+            if (jids.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'no accountjids supplied');
+            }
+            final reenabled = <String>[];
+            final skipped = <String>[];
+            for (final j in jids) {
+              try {
+                final pj = parseJid(j);
+                if (pj.domain != domain) {
+                  skipped.add(j);
+                  continue;
+                }
+                if (userStore.reenableUser(pj.local)) {
+                  reenabled.add(pj.bare().toString());
+                } else {
+                  skipped.add(j);
+                }
+              } catch (_) {
+                skipped.add(j);
+              }
+            }
+            return AdHocResult.completed(
+                noteType: skipped.isEmpty ? 'info' : 'warn',
+                noteText:
+                    're-enabled ${reenabled.length}; skipped ${skipped.length}');
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-disabled-users-num',
+          name: 'Get Number of Disabled Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final n = userStore.listDisabledUsers().length;
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            x.c('field', {
+              'var': 'disableduserstotal',
+              'label': 'Number of disabled users',
+            }).c('value').t('$n');
+            return x;
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-disabled-users-list',
+          name: 'Get List of Disabled Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final users = userStore.listDisabledUsers().toList()..sort();
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            final field = x.c('field', {
+              'var': 'disableduserjids',
+              'label': 'The list of disabled users',
+              'type': 'jid-multi',
+            });
+            for (final u in users) {
+              field.c('value').t('$u@$domain');
+            }
+            return x;
+          },
+        ),
       ];
 
   /// Shared form-render / form-process for #set-motd and #edit-motd.

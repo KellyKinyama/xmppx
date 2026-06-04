@@ -123,6 +123,15 @@ class SqliteStores {
     if (!mamCols.contains('entry_id')) {
       _db.execute('ALTER TABLE mam ADD COLUMN entry_id TEXT');
     }
+    final userCols = _db
+        .select('PRAGMA table_info(users)')
+        .map((r) => r['name'] as String)
+        .toSet();
+    if (!userCols.contains('disabled')) {
+      _db.execute(
+        'ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0',
+      );
+    }
   }
 }
 
@@ -156,6 +165,7 @@ class _SqliteUserStore implements UserStore {
     required String password,
     required String domain,
   }) {
+    if (isDisabled(user)) return false;
     final stored = lookupPassword(user);
     return stored != null && stored == password;
   }
@@ -225,6 +235,35 @@ class _SqliteUserStore implements UserStore {
     _db.execute('UPDATE users SET password = ? WHERE user = ?',
         [password, user]);
     return true;
+  }
+
+  @override
+  bool disableUser(String user) {
+    if (!exists(user)) return false;
+    _db.execute('UPDATE users SET disabled = 1 WHERE user = ?', [user]);
+    return true;
+  }
+
+  @override
+  bool reenableUser(String user) {
+    if (!isDisabled(user)) return false;
+    _db.execute('UPDATE users SET disabled = 0 WHERE user = ?', [user]);
+    return true;
+  }
+
+  @override
+  bool isDisabled(String user) {
+    final r = _db.select(
+        'SELECT disabled FROM users WHERE user = ?', [user]);
+    if (r.isEmpty) return false;
+    return (r.first['disabled'] as int? ?? 0) != 0;
+  }
+
+  @override
+  Iterable<String> listDisabledUsers() {
+    final rows = _db.select(
+        'SELECT user FROM users WHERE disabled = 1 ORDER BY user');
+    return [for (final r in rows) r['user'] as String];
   }
 }
 
