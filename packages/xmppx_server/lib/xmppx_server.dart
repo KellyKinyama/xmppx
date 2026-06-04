@@ -5,6 +5,7 @@ export 'package:xmppx_connection/xmppx_connection.dart' show Transport;
 export 'src/namespaces.dart';
 export 'src/roster_store.dart';
 export 'src/user_store.dart';
+export 'src/ldap_user_store.dart';
 export 'src/server_stream.dart';
 export 'src/server.dart';
 export 'src/offline_store.dart';
