@@ -46,10 +46,13 @@ Future<Element> _waitForMsg(
     }
   };
   c.events.on('stanza', handler);
-  return completer.future.timeout(timeout, onTimeout: () {
-    c.events.off('stanza', handler);
-    throw TimeoutException('no matching stanza');
-  });
+  return completer.future.timeout(
+    timeout,
+    onTimeout: () {
+      c.events.off('stanza', handler);
+      throw TimeoutException('no matching stanza');
+    },
+  );
 }
 
 void main() {
@@ -116,11 +119,7 @@ void main() {
         listenHost: '127.0.0.1',
         listenPort: 0,
         peers: [
-          ClusterPeer(
-            nodeId: 'B',
-            host: '127.0.0.1',
-            port: nB.listenBoundPort,
-          ),
+          ClusterPeer(nodeId: 'B', host: '127.0.0.1', port: nB.listenBoundPort),
         ],
         sharedSecret: _secret,
         dialRetry: const Duration(milliseconds: 80),
@@ -128,7 +127,8 @@ void main() {
       await nA.start();
 
       await _waitFor(
-        () => nA.connectedPeerIds.contains('B') &&
+        () =>
+            nA.connectedPeerIds.contains('B') &&
             nB.connectedPeerIds.contains('A'),
       );
 
@@ -162,40 +162,42 @@ void main() {
       await sB.close();
     });
 
-    test('alice publishes on A; bob (subscribed, on B) receives event',
-        () async {
-      final notify = _waitForMsg(
-        bob,
-        (e) =>
-            e.name == 'message' &&
-            e.attrs['from'] == 'alice@$_domain' &&
-            e.getChild('event', nsPubsubEvent) != null,
-      );
+    test(
+      'alice publishes on A; bob (subscribed, on B) receives event',
+      () async {
+        final notify = _waitForMsg(
+          bob,
+          (e) =>
+              e.name == 'message' &&
+              e.attrs['from'] == 'alice@$_domain' &&
+              e.getChild('event', nsPubsubEvent) != null,
+        );
 
-      final pub = Element('iq', {'type': 'set', 'id': 'p1'});
-      pub
-          .c('pubsub', {'xmlns': nsPubsub})
-          .c('publish', {'node': _nsTune})
-          .c('item', {'id': 'current'})
-          .c('tune', {'xmlns': _nsTune})
-          .c('title')
-          .t('Cluster Anthem');
-      final reply = await alice.iqCaller
-          .request(pub)
-          .timeout(const Duration(seconds: 3));
-      expect(reply.attrs['type'], 'result');
+        final pub = Element('iq', {'type': 'set', 'id': 'p1'});
+        pub
+            .c('pubsub', {'xmlns': nsPubsub})
+            .c('publish', {'node': _nsTune})
+            .c('item', {'id': 'current'})
+            .c('tune', {'xmlns': _nsTune})
+            .c('title')
+            .t('Cluster Anthem');
+        final reply = await alice.iqCaller
+            .request(pub)
+            .timeout(const Duration(seconds: 3));
+        expect(reply.attrs['type'], 'result');
 
-      final msg = await notify;
-      final event = msg.getChild('event', nsPubsubEvent)!;
-      final items = event.getChild('items')!;
-      expect(items.attrs['node'], _nsTune);
-      final item = items.getChild('item')!;
-      expect(item.attrs['id'], 'current');
-      expect(
-        item.getChild('tune', _nsTune)!.getChildText('title'),
-        'Cluster Anthem',
-      );
-    });
+        final msg = await notify;
+        final event = msg.getChild('event', nsPubsubEvent)!;
+        final items = event.getChild('items')!;
+        expect(items.attrs['node'], _nsTune);
+        final item = items.getChild('item')!;
+        expect(item.attrs['id'], 'current');
+        expect(
+          item.getChild('tune', _nsTune)!.getChildText('title'),
+          'Cluster Anthem',
+        );
+      },
+    );
 
     test('alice retracts node on A; bob on B receives <delete>', () async {
       // First publish so something exists to delete.
@@ -225,9 +227,7 @@ void main() {
       );
 
       final del = Element('iq', {'type': 'set', 'id': 'd1'});
-      del
-          .c('pubsub', {'xmlns': nsPubsubOwner})
-          .c('delete', {'node': _nsTune});
+      del.c('pubsub', {'xmlns': nsPubsubOwner}).c('delete', {'node': _nsTune});
       final reply = await alice.iqCaller
           .request(del)
           .timeout(const Duration(seconds: 3));

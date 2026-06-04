@@ -50,8 +50,7 @@ class LdapUserStore implements UserStore {
   }) async {
     final key = _cacheKey(user, password);
     final hit = _positiveCache[key];
-    if (hit != null &&
-        DateTime.now().difference(hit) < _plainCacheTtl) {
+    if (hit != null && DateTime.now().difference(hit) < _plainCacheTtl) {
       return true;
     }
     final r = await client.simpleBind(bindDn: _dn(user), password: password);
@@ -81,9 +80,8 @@ class LdapUserStore implements UserStore {
   bool setPassword(String user, String password) => false;
 
   @override
-  String issueFastToken(String user) => throw UnsupportedError(
-        'LdapUserStore does not issue FAST tokens',
-      );
+  String issueFastToken(String user) =>
+      throw UnsupportedError('LdapUserStore does not issue FAST tokens');
 
   @override
   bool validateFastToken(String user, String token) => false;
