@@ -158,6 +158,8 @@ class Server {
     this.authFailureWindow = const Duration(minutes: 1),
     this.maxAcceptsPerIp = 60,
     this.acceptWindow = const Duration(minutes: 1),
+    this.maxSubscriptionsPerSender = 30,
+    this.subscriptionWindow = const Duration(minutes: 1),
     this.smAckRequestInterval = Duration.zero,
     this.smAckTimeout = const Duration(seconds: 30),
     this.redirectPolicy,
@@ -255,6 +257,15 @@ class Server {
   /// reconnecting after network blips but stops accept-flood DoS.
   final int maxAcceptsPerIp;
   final Duration acceptWindow;
+  /// Sliding-window cap on RFC 6121 presence subscription stanzas
+  /// (`subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`) per
+  /// sender bare JID within [subscriptionWindow]. Excess requests
+  /// are dropped and emitted via the `subscribe-throttle` event so an
+  /// abusive account can't carpet-bomb the directory with subscribe
+  /// requests. Default 30/minute is generous for a real user adding
+  /// contacts in bulk but stops spammers cold.
+  final int maxSubscriptionsPerSender;
+  final Duration subscriptionWindow;
   /// XEP-0198 server-side ack-request scheduler (C27). When > 0 the
   /// server periodically sends `<r/>` after a client enables SM and
   /// tears the stream down with `<connection-timeout/>` if no `<a/>`
@@ -278,6 +289,7 @@ class Server {
   int _conns = 0;
   final Map<String, List<DateTime>> _authFailuresByIp = {};
   final Map<String, List<DateTime>> _acceptsByIp = {};
+  final Map<String, List<DateTime>> _subscriptionsBySender = {};
   final String _identityName;
   final String _identityCategory;
   final String _identityType;
@@ -518,6 +530,21 @@ class Server {
     if (list.length >= maxAuthFailuresPerIp) {
       events.emit('auth-throttle', ip);
     }
+  }
+
+  /// Sliding-window record-and-test for the per-sender subscription
+  /// throttle. Returns `true` if the request is allowed (and was
+  /// recorded), `false` if [maxSubscriptionsPerSender] would be
+  /// exceeded inside [subscriptionWindow].
+  bool _recordSubscription(String senderBare) {
+    final now = DateTime.now();
+    final cutoff = now.subtract(subscriptionWindow);
+    final list =
+        _subscriptionsBySender.putIfAbsent(senderBare, () => <DateTime>[]);
+    list.removeWhere((t) => t.isBefore(cutoff));
+    if (list.length >= maxSubscriptionsPerSender) return false;
+    list.add(now);
+    return true;
   }
 
   /// Hook invoked from `_routeUnicast` when a stanza's recipient is on a
@@ -3195,6 +3222,14 @@ class Server {
     final senderBare = sender.bare();
     if (contactBare.toString() == senderBare.toString()) {
       return; // ignore self-subscription
+    }
+
+    // Sliding-window per-sender rate limit on subscription stanzas
+    // (RFC 6121 §3.1 + XEP-0016 §3 spirit). Drops on exceed; counted
+    // for all four subscription types so a flap-loop is also caught.
+    if (!_recordSubscription(senderBare.toString())) {
+      events.emit('subscribe-throttle', pres);
+      return;
     }
 
     // Server stamps both addresses to bare JIDs (RFC 6121 §3.1.3).
