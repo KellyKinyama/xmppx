@@ -22,6 +22,7 @@ import 'private_xml_store.dart';
 import 'remote_router.dart';
 import 'roster_store.dart';
 import 'server_stream.dart';
+import 'shared_roster_store.dart';
 import 'user_store.dart';
 import 'vcard_store.dart';
 import 'xmpp_component.dart';
@@ -83,6 +84,7 @@ class Server {
     PendingSubscriptionsStore? pendingSubscriptionsStore,
     MucService? mucService,
     List<XmppComponent>? components,
+    SharedRosterStore? sharedRoster,
     SecurityContext? tlsContext,
     bool tlsRequired = true,
     String identityName = 'xmppx',
@@ -122,6 +124,7 @@ class Server {
        _components = {
          for (final c in components ?? const <XmppComponent>[]) c.host: c,
        },
+       sharedRoster = sharedRoster ?? SharedRosterStore.inMemory(),
        tlsContext = tlsContext,
        tlsRequired = tlsRequired,
        _identityName = identityName,
@@ -151,6 +154,10 @@ class Server {
   final PendingSubscriptionsStore pendingSubscriptionsStore;
   final MucService? mucService;
   final Map<String, XmppComponent> _components;
+
+  /// Openfire-style shared roster groups: every member of a group is
+  /// virtually rostered with [Subscription.both] to every other member.
+  final SharedRosterStore sharedRoster;
 
   /// Optional cluster bridge. When set, stanzas addressed to a bare JID
   /// that has no local sessions are offered to [clusterRouter] for
@@ -359,6 +366,7 @@ class Server {
     if (_ss != null) {
       throw StateError('Server already listening on ${_ss!.port}');
     }
+    sharedRoster.addListener(_onSharedRosterChange);
     final ss = await ServerSocket.bind(host, port);
     _ss = ss;
     ss.listen(
@@ -594,7 +602,7 @@ class Server {
           unawaited(s.deliver(unav));
         }
       }
-      for (final it in rosterStore.get(key)) {
+      for (final it in _effectiveRoster(key)) {
         if (it.subscription == Subscription.from ||
             it.subscription == Subscription.both) {
           _deliverToJid(it.jid, unav);
@@ -1332,7 +1340,7 @@ class Server {
       _replyEmptyResult(to, id);
       return;
     }
-    final items = rosterStore.get(ownerBare);
+    final items = _effectiveRoster(ownerBare);
     final iq = Element('iq', {
       'type': 'result',
       'id': id,
@@ -1667,7 +1675,7 @@ class Server {
     required String requesterBare,
   }) {
     if (ownerBare == requesterBare) return true;
-    for (final it in rosterStore.get(ownerBare)) {
+    for (final it in _effectiveRoster(ownerBare)) {
       if (it.jid.bare().toString() == requesterBare) {
         return it.subscription == Subscription.from ||
             it.subscription == Subscription.both;
@@ -1716,7 +1724,7 @@ class Server {
   void _broadcastPepNodeDeleted(JID owner, String node) {
     final ownerBare = owner.bare().toString();
     final recipients = <String>{ownerBare};
-    for (final it in rosterStore.get(ownerBare)) {
+    for (final it in _effectiveRoster(ownerBare)) {
       if (it.subscription == Subscription.from ||
           it.subscription == Subscription.both) {
         recipients.add(it.jid.bare().toString());
@@ -1747,7 +1755,7 @@ class Server {
     final nodes = pepStore.nodes(ownerBare);
     if (nodes.isEmpty) return;
     final recipients = <String>{};
-    for (final it in rosterStore.get(ownerBare)) {
+    for (final it in _effectiveRoster(ownerBare)) {
       if (it.subscription == Subscription.from ||
           it.subscription == Subscription.both) {
         recipients.add(it.jid.bare().toString());
@@ -1784,7 +1792,7 @@ class Server {
   ) {
     final ownerBare = owner.bare().toString();
     final recipients = <String>{ownerBare};
-    for (final it in rosterStore.get(ownerBare)) {
+    for (final it in _effectiveRoster(ownerBare)) {
       if (it.subscription == Subscription.from ||
           it.subscription == Subscription.both) {
         recipients.add(it.jid.bare().toString());
@@ -2478,6 +2486,49 @@ class Server {
   bool _hasHint(Element msg, String name) =>
       msg.getChild(name, nsHints) != null;
 
+  // -- shared roster groups (Openfire-style) ------------------------------
+
+  /// Effective roster for [ownerBare]: persistent items from
+  /// [rosterStore] PLUS virtual `both`-subscription entries injected by
+  /// [sharedRoster] for fellow members of any shared group, EXCEPT when
+  /// the persistent roster already has a real entry for that contact
+  /// (the real one wins so the user's name/groups are preserved).
+  List<RosterItem> _effectiveRoster(String ownerBare) {
+    final real = rosterStore.get(ownerBare);
+    final shared = sharedRoster.effectiveItemsFor(ownerBare);
+    if (shared.isEmpty) return real;
+    final realJids = {for (final r in real) r.jid.bare().toString()};
+    return [
+      ...real,
+      ...shared.where((s) => !realJids.contains(s.jid.bare().toString())),
+    ];
+  }
+
+  void _onSharedRosterChange(Set<String> affected) {
+    // Push the new effective roster delta to every affected user's
+    // online resources.
+    for (final bare in affected) {
+      final list = _sessions[bare];
+      if (list == null || list.isEmpty) continue;
+      final items = _effectiveRoster(bare);
+      final push = Element('iq', {
+        'to': bare,
+        'type': 'set',
+        'id': 'shared-roster-${_nextStanzaId()}',
+      });
+      final q = push.c('query', {
+        'xmlns': nsRoster,
+        'ver': rosterStore.version(bare),
+      });
+      for (final it in items) {
+        q.appendChild(it.toXml());
+      }
+      for (final s in list) {
+        unawaited(s.deliver(_cloneElement(push)));
+      }
+    }
+  }
+
   // -- presence ------------------------------------------------------------
 
   void _handleSelfPresence(Element presence, JID from) {
@@ -2506,7 +2557,7 @@ class Server {
     if (!isAvailable && !isUnavailable) return;
 
     // (2) Broadcast to roster contacts subscribed to us (from/both).
-    for (final it in rosterStore.get(bareKey)) {
+    for (final it in _effectiveRoster(bareKey)) {
       if (it.subscription == Subscription.from ||
           it.subscription == Subscription.both) {
         _deliverToJid(it.jid, presence);
@@ -2543,7 +2594,7 @@ class Server {
           _deliverToJid(from, p);
         }
       }
-      for (final it in rosterStore.get(bareKey)) {
+      for (final it in _effectiveRoster(bareKey)) {
         if (it.subscription != Subscription.to &&
             it.subscription != Subscription.both) {
           continue;
@@ -2572,7 +2623,7 @@ class Server {
   /// [me], who has just become available.
   void _replayContactsPepToMe(JID me) {
     final meBare = me.bare().toString();
-    for (final it in rosterStore.get(meBare)) {
+    for (final it in _effectiveRoster(meBare)) {
       if (it.subscription != Subscription.to &&
           it.subscription != Subscription.both) {
         continue;
