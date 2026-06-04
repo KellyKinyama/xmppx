@@ -71,6 +71,7 @@ const String nsRosterX = 'http://jabber.org/protocol/rosterx';
 const String nsSecLabel = 'urn:xmpp:sec-label:0';
 const String nsAmp = 'http://jabber.org/protocol/amp';
 const String nsCommands = 'http://jabber.org/protocol/commands';
+const String nsAdmin = 'http://jabber.org/protocol/admin';
 const String nsHats = 'urn:xmpp:hats:0';
 const String nsAmpErrors = 'http://jabber.org/protocol/amp#errors';
 const String nsHttpAuth = 'http://jabber.org/protocol/http-auth';

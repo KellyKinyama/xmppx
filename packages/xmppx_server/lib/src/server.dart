@@ -56,6 +56,7 @@ class AdHocCommand {
     required this.name,
     this.execute,
     this.executeStaged,
+    this.adminOnly = false,
   }) : assert(
          execute != null || executeStaged != null,
          'AdHocCommand needs either execute or executeStaged',
@@ -69,6 +70,10 @@ class AdHocCommand {
     String? action,
     String? sessionId,
   )? executeStaged;
+  /// When true, only requesters whose bare JID is in [Server.admins]
+  /// may execute this command; others get
+  /// `<error type='auth'><forbidden/></error>` (XEP-0133 §3).
+  final bool adminOnly;
 }
 
 /// XEP-0050 multi-stage result. Use [AdHocResult.executing] to keep
@@ -150,6 +155,7 @@ class Server {
     List<Map<String, String>>? externalServices,
     Map<String, BobBlob>? bobBlobs,
     List<AdHocCommand>? adHocCommands,
+    Set<String>? admins,
     this.inBandRegistration = false,
     this.allowAnonymous = false,
     this.maxStanzaSize = 262144,
@@ -194,7 +200,16 @@ class Server {
        _adHocCommands = {
          for (final c in adHocCommands ?? const <AdHocCommand>[]) c.node: c,
        },
-       _startedAt = DateTime.now();
+       admins = admins ?? const <String>{},
+       _startedAt = DateTime.now() {
+    // XEP-0133 built-in admin commands. Registered unconditionally so
+    // they appear in disco#items for admins regardless of whether the
+    // operator passed a user-supplied AdHoc list, but each is gated by
+    // adminOnly + the `admins` set at dispatch time.
+    for (final c in _builtinAdminCommands()) {
+      _adHocCommands.putIfAbsent(c.node, () => c);
+    }
+  }
 
   final String domain;
   final UserStore userStore;
@@ -314,6 +329,11 @@ class Server {
   final Map<String, AdHocCommand> _adHocCommands;
   final Map<String, _AdHocSession> _adHocSessions = {};
   int _adHocSessionSeq = 0;
+  /// Bare JIDs that may execute XEP-0133 admin commands (and any
+  /// user-supplied [AdHocCommand] with `adminOnly: true`). Non-admin
+  /// requesters get `<forbidden/>` and admin-only commands are
+  /// hidden from their `disco#items` listing on the commands node.
+  final Set<String> admins;
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -2198,6 +2218,7 @@ class Server {
       final names = _adHocCommands.keys.toList()..sort();
       for (final n in names) {
         final c = _adHocCommands[n]!;
+        if (c.adminOnly && !admins.contains(to.bare().toString())) continue;
         q.c('item', {'jid': domain, 'node': c.node, 'name': c.name});
       }
     } else if (node == null) {
@@ -2212,6 +2233,79 @@ class Server {
     _deliverToJid(to, iq);
   }
 
+  /// XEP-0133 built-in admin commands. Each is `adminOnly: true` so
+  /// dispatch returns `<forbidden/>` for non-admin requesters and the
+  /// disco#items listing on `node='http://jabber.org/protocol/commands'`
+  /// hides them from non-admins. Currently implements:
+  ///   - `#get-online-users-num` (XEP-0133 §4.1)
+  ///   - `#get-online-users-list` (XEP-0133 §4.2)
+  ///   - `#get-registered-users-num` (XEP-0133 §4.5)
+  List<AdHocCommand> _builtinAdminCommands() => [
+        AdHocCommand(
+          node: '$nsAdmin#get-online-users-num',
+          name: 'Get Number of Online Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final n = _sessions.length;
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            x.c('field', {'var': 'onlineuserstotal', 'label': 'Number of online users'})
+                .c('value')
+                .t('$n');
+            return x;
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-online-users-list',
+          name: 'Get List of Online Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final jids = _sessions.keys.toList()..sort();
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            final field = x.c('field', {
+              'var': 'onlineuserjids',
+              'label': 'The list of online users',
+              'type': 'jid-multi',
+            });
+            for (final j in jids) {
+              field.c('value').t(j);
+            }
+            return x;
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-registered-users-num',
+          name: 'Get Number of Registered Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final n = userStore.listUsers().length;
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            x.c('field', {
+              'var': 'registereduserstotal',
+              'label': 'Number of registered users',
+            }).c('value').t('$n');
+            return x;
+          },
+        ),
+      ];
+
   /// XEP-0050 command runner. Single-step handlers ([AdHocCommand.execute])
   /// always reply `status='completed'`. Multi-stage handlers
   /// ([AdHocCommand.executeStaged]) drive a wizard: the server mints
@@ -2225,6 +2319,10 @@ class Server {
     final handler = node == null ? null : _adHocCommands[node];
     if (handler == null) {
       _replyIqError(from, id, 'item-not-found', 'cancel');
+      return;
+    }
+    if (handler.adminOnly && !admins.contains(from.bare().toString())) {
+      _replyIqError(from, id, 'forbidden', 'auth');
       return;
     }
     final sessionId = cmd.attrs['sessionid'];
