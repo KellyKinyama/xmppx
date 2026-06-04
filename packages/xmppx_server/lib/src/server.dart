@@ -360,6 +360,13 @@ class Server {
   /// [routeRemoteInbound].
   final Set<String> _blacklist = <String>{};
   final Set<String> _whitelist = <String>{};
+
+  /// XEP-0379 Pre-Authenticated Roster Subscription: bare-JID-string of
+  /// the token issuer keyed by token. A token is consumed (one-shot) the
+  /// first time an incoming subscribe presence carries a matching
+  /// `<preauth/>` for the issuer; the issuer's server then auto-replies
+  /// with `<presence type='subscribed'/>` on the issuer's behalf.
+  final Map<String, String> _parsTokens = <String, String>{};
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -1295,6 +1302,15 @@ class Server {
       return;
     }
 
+    // XEP-0379 §4: client requests a one-shot pre-auth token from its
+    // own server. We return `<query xmlns='urn:xmpp:pars:0' token='X'/>`
+    // and remember `token -> issuer bare JID`.
+    final parsQ = iq.getChild('query', nsPars);
+    if (parsQ != null && type == 'set') {
+      _mintParsToken(from, id);
+      return;
+    }
+
     final rosterQ = iq.getChild('query', nsRoster);
     if (rosterQ != null) {
       if (type == 'get') {
@@ -1486,6 +1502,32 @@ class Server {
       'to': to.toString(),
     });
     _deliverToJid(to, iq);
+  }
+
+  /// XEP-0379 §4: mint a one-shot pre-auth subscription token bound to
+  /// [from]'s bare JID and reply to [id] with
+  /// `<iq type='result'><query xmlns='urn:xmpp:pars:0' token='X'/></iq>`.
+  void _mintParsToken(JID from, String id) {
+    final bare = from.bare().toString();
+    final tok = _randomToken(24);
+    _parsTokens[tok] = bare;
+    final iq = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': domain,
+      'to': from.toString(),
+    });
+    iq.c('query', {'xmlns': nsPars, 'token': tok});
+    _deliverToJid(from, iq);
+  }
+
+  static String _randomToken(int bytes) {
+    final r = Random.secure();
+    final out = StringBuffer();
+    for (var i = 0; i < bytes; i++) {
+      out.write(r.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return out.toString();
   }
 
   /// XEP-0157 server-info form. Appended to the server's disco#info
@@ -4368,6 +4410,23 @@ class Server {
         // answer with subscribed / unsubscribed).
         pendingSubscriptionsStore.add(cBare, sBare);
         _deliverToJid(contactBare, pres);
+        // XEP-0379 §6: if the request carries a valid <preauth/> token
+        // issued by the contact, the contact's server auto-approves on
+        // the contact's behalf and burns the token.
+        if (contactBare.domain == domain) {
+          final preauth = pres.getChild('preauth', nsPars);
+          final tok = preauth?.attrs['token'];
+          if (tok != null && _parsTokens[tok] == cBare) {
+            _parsTokens.remove(tok);
+            final approved = Element('presence', {
+              'type': 'subscribed',
+              'from': cBare,
+              'to': sBare,
+            });
+            _handlePresenceSubscription(
+                approved, contactBare, 'subscribed');
+          }
+        }
       case 'subscribed':
         // Sender (contact-side B) approves; update both rosters and route.
         // RFC 6121 §3.1.6: clear ask='subscribe' on requester's roster
