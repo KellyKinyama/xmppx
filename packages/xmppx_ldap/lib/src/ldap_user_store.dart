@@ -78,6 +78,9 @@ class LdapUserStore implements UserStore {
   bool register(String user, String password) => false;
 
   @override
+  bool setPassword(String user, String password) => false;
+
+  @override
   String issueFastToken(String user) => throw UnsupportedError(
         'LdapUserStore does not issue FAST tokens',
       );
@@ -93,4 +96,16 @@ class LdapUserStore implements UserStore {
 
   @override
   bool deleteUser(String user) => false;
+
+  @override
+  bool disableUser(String user) => false;
+
+  @override
+  bool reenableUser(String user) => false;
+
+  @override
+  bool isDisabled(String user) => false;
+
+  @override
+  Iterable<String> listDisabledUsers() => const <String>[];
 }

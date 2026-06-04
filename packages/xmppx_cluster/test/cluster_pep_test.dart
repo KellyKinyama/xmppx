@@ -1,29 +1,35 @@
 // Copyright (C) 2026 xmppx contributors. SPDX-License-Identifier: ISC.
 //
-// C104: cross-node PEP fan-out via TcpClusterRouter.
+// Cross-node PEP fan-out via ClusterNode.
 //
 // Two Server nodes share UserStore + RosterStore + PepStore (the
 // shape any real DB-backed cluster takes) and connect over the
-// C101 cluster transport. A PEP publish on node A must reach a
+// xmppx_cluster transport. A PEP publish on node A must reach a
 // subscriber bound to node B as a `<message type=headline>` event.
 
 import 'dart:async';
 
 import 'package:test/test.dart';
 import 'package:xmppx_client/xmppx_client.dart';
+import 'package:xmppx_cluster/xmppx_cluster.dart';
 import 'package:xmppx_jid/xmppx_jid.dart' show parseJid;
 import 'package:xmppx_server/xmppx_server.dart';
 import 'package:xmppx_xml/xmppx_xml.dart';
 
-const _domain = 'example.com';
+const _domain = 'cluster.test';
+const _secret = 'shared-cluster-secret';
 const String _nsTune = 'http://jabber.org/protocol/tune';
 
-Future<void> _waitFor(bool Function() cond, {int tries = 60}) async {
-  for (var i = 0; i < tries; i++) {
-    if (cond()) return;
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+Future<void> _waitFor(
+  bool Function() pred, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(deadline)) {
+    if (pred()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
   }
-  expect(cond(), isTrue, reason: 'condition never became true');
+  throw TimeoutException('predicate did not become true within $timeout');
 }
 
 Future<Element> _waitForMsg(
@@ -47,11 +53,11 @@ Future<Element> _waitForMsg(
 }
 
 void main() {
-  group('xmppx C104 cross-node PEP fan-out', () {
+  group('ClusterNode cross-node PEP fan-out', () {
     late Server sA;
     late Server sB;
-    late TcpClusterRouter cA;
-    late TcpClusterRouter cB;
+    late ClusterNode nA;
+    late ClusterNode nB;
     late Client alice;
     late Client bob;
 
@@ -76,39 +82,55 @@ void main() {
         ),
       );
 
-      cA = TcpClusterRouter(
-        nodeId: 'A',
-        bindAddress: '127.0.0.1',
-        bindPort: 0,
-        seeds: const [],
-      );
       sA = Server(
         domain: _domain,
         userStore: users,
         rosterStore: roster,
         pepStore: pep,
-        clusterRouter: cA,
       );
       await sA.listen(host: '127.0.0.1', port: 0);
-      await cA.start(sA);
 
-      cB = TcpClusterRouter(
-        nodeId: 'B',
-        bindAddress: '127.0.0.1',
-        bindPort: 0,
-        seeds: [('127.0.0.1', cA.boundPort)],
-      );
       sB = Server(
         domain: _domain,
         userStore: users,
         rosterStore: roster,
         pepStore: pep,
-        clusterRouter: cB,
       );
       await sB.listen(host: '127.0.0.1', port: 0);
-      await cB.start(sB);
 
-      await _waitFor(() => cA.peerCount > 0 && cB.peerCount > 0);
+      // Bring up B first with no peers, then A dials B.
+      nB = ClusterNode(
+        server: sB,
+        nodeId: 'B',
+        listenHost: '127.0.0.1',
+        listenPort: 0,
+        peers: const [],
+        sharedSecret: _secret,
+        dialRetry: const Duration(milliseconds: 80),
+      );
+      await nB.start();
+
+      nA = ClusterNode(
+        server: sA,
+        nodeId: 'A',
+        listenHost: '127.0.0.1',
+        listenPort: 0,
+        peers: [
+          ClusterPeer(
+            nodeId: 'B',
+            host: '127.0.0.1',
+            port: nB.listenBoundPort,
+          ),
+        ],
+        sharedSecret: _secret,
+        dialRetry: const Duration(milliseconds: 80),
+      );
+      await nA.start();
+
+      await _waitFor(
+        () => nA.connectedPeerIds.contains('B') &&
+            nB.connectedPeerIds.contains('A'),
+      );
 
       alice = await Client.tcp(host: '127.0.0.1', port: sA.port);
       bob = await Client.tcp(host: '127.0.0.1', port: sB.port);
@@ -119,13 +141,12 @@ void main() {
           .start(jid: parseJid('bob@$_domain'), password: 'p')
           .timeout(const Duration(seconds: 5));
 
-      // initial presence so PEP +notify rules fire normally
+      // Initial presence so PEP +notify rules fire normally.
       await alice.sendStanza(Element('presence'));
       await bob.sendStanza(Element('presence'));
 
-      // wait for B's bob binding to gossip to A
-      await _waitFor(() => cA.hasRemoteBinding('bob@$_domain'));
-      await _waitFor(() => cB.hasRemoteBinding('alice@$_domain'));
+      await _waitFor(() => nA.hasRemoteBinding('bob@$_domain'));
+      await _waitFor(() => nB.hasRemoteBinding('alice@$_domain'));
     });
 
     tearDown(() async {
@@ -135,8 +156,8 @@ void main() {
       try {
         await bob.stop(timeout: const Duration(milliseconds: 500));
       } catch (_) {}
-      await cA.close();
-      await cB.close();
+      await nA.stop();
+      await nB.stop();
       await sA.close();
       await sB.close();
     });
