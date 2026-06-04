@@ -2461,6 +2461,61 @@ class Server {
                 noteText: 'ended $killed session(s)');
           },
         ),
+        AdHocCommand(
+          node: '$nsAdmin#announce',
+          name: 'Send Announcement to Online Users',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Sending Announcement to Online Users');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'subject',
+                'type': 'text-single',
+                'label': 'Subject',
+              });
+              form.c('field', {
+                'var': 'body',
+                'type': 'text-multi',
+                'label': 'Announcement',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final fields = _formFields(submit);
+            final body = (fields['body'] ?? const <String>[]).join('\n');
+            final subject = fields['subject']?.firstOrNull;
+            if (body.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'announcement body is empty');
+            }
+            var delivered = 0;
+            for (final entry in _sessions.entries) {
+              for (final s in List<ServerStream>.from(entry.value)) {
+                final to = s.boundJid;
+                if (to == null) continue;
+                final msg = Element('message', {
+                  'type': 'headline',
+                  'from': domain,
+                  'to': to.toString(),
+                });
+                if (subject != null && subject.isNotEmpty) {
+                  msg.c('subject').t(subject);
+                }
+                msg.c('body').t(body);
+                _deliverToJid(to, msg);
+                delivered++;
+              }
+            }
+            return AdHocResult.completed(
+                noteType: 'info',
+                noteText: 'announcement delivered to $delivered session(s)');
+          },
+        ),
       ];
 
   /// Extract `<field var='X'><value>...</value>*</field>` entries from
