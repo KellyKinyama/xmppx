@@ -334,6 +334,13 @@ class Server {
   /// requesters get `<forbidden/>` and admin-only commands are
   /// hidden from their `disco#items` listing on the commands node.
   final Set<String> admins;
+
+  /// XEP-0133 §3.6 Message Of The Day. When [_motdBody] is non-empty
+  /// the server sends `<message type='headline'/>` to every newly bound
+  /// full JID. Managed via the #set-motd / #edit-motd / #delete-motd
+  /// admin commands.
+  String? _motdSubject;
+  String? _motdBody;
   final DateTime _startedAt;
   final Emitter events = Emitter();
 
@@ -654,6 +661,21 @@ class Server {
         _sessions.putIfAbsent(bareKey, () => []).add(stream);
         events.emit('session', stream);
         events.emit('session-bound', j);
+        // XEP-0133 §3.6: deliver the current Message Of The Day to every
+        // newly bound full JID, as a `<message type='headline'/>` from
+        // the server domain. Skip if no MOTD configured.
+        if (_motdBody != null && _motdBody!.isNotEmpty) {
+          final msg = Element('message', {
+            'type': 'headline',
+            'from': domain,
+            'to': j.toString(),
+          });
+          if (_motdSubject != null && _motdSubject!.isNotEmpty) {
+            msg.c('subject').t(_motdSubject!);
+          }
+          msg.c('body').t(_motdBody!);
+          _deliverToJid(j, msg);
+        }
       }
     });
     stream.events.on('resumable', (Object? id, [Object? _]) {
@@ -2516,7 +2538,79 @@ class Server {
                 noteText: 'announcement delivered to $delivered session(s)');
           },
         ),
+        AdHocCommand(
+          node: '$nsAdmin#set-motd',
+          name: 'Set Message of the Day',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) =>
+              _motdSetOrEdit(cmd, prefill: false),
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#edit-motd',
+          name: 'Edit Message of the Day',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) =>
+              _motdSetOrEdit(cmd, prefill: true),
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#delete-motd',
+          name: 'Delete Message of the Day',
+          adminOnly: true,
+          execute: (_, __) {
+            _motdSubject = null;
+            _motdBody = null;
+            return null;
+          },
+        ),
       ];
+
+  /// Shared form-render / form-process for #set-motd and #edit-motd.
+  /// When [prefill] is true, the rendered form is populated with the
+  /// currently stored MOTD subject/body (XEP-0133 §3.6.2 edit behaviour).
+  AdHocResult _motdSetOrEdit(Element cmd, {required bool prefill}) {
+    final submit = cmd.getChild('x', nsXData);
+    if (submit == null || submit.attrs['type'] != 'submit') {
+      final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+      form.c('title').t(prefill
+          ? 'Editing the Message of the Day'
+          : 'Setting the Message of the Day');
+      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+          .c('value')
+          .t(nsAdmin);
+      final subjField = form.c('field', {
+        'var': 'subject',
+        'type': 'text-single',
+        'label': 'Subject',
+      });
+      if (prefill && _motdSubject != null && _motdSubject!.isNotEmpty) {
+        subjField.c('value').t(_motdSubject!);
+      }
+      final bodyField = form.c('field', {
+        'var': 'body',
+        'type': 'text-multi',
+        'label': 'Message of the Day',
+      });
+      bodyField.c('required');
+      if (prefill && _motdBody != null) {
+        for (final line in _motdBody!.split('\n')) {
+          bodyField.c('value').t(line);
+        }
+      }
+      return AdHocResult.executing(
+          payload: form, defaultAction: 'complete');
+    }
+    final fields = _formFields(submit);
+    final body = (fields['body'] ?? const <String>[]).join('\n');
+    final subject = fields['subject']?.firstOrNull;
+    if (body.isEmpty) {
+      return AdHocResult.completed(
+          noteType: 'error', noteText: 'MOTD body is empty');
+    }
+    _motdSubject = subject;
+    _motdBody = body;
+    return AdHocResult.completed(
+        noteType: 'info', noteText: prefill ? 'MOTD updated' : 'MOTD set');
+  }
 
   /// Extract `<field var='X'><value>...</value>*</field>` entries from
   /// a submitted XEP-0004 data form into a `var → [values]` map. Empty
