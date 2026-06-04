@@ -318,6 +318,7 @@ class Server {
     nsBob,
     nsRosterX,
     nsSecLabel,
+    nsPush,
     nsAmp,
     nsCommands,
     nsHttpAuth,
@@ -461,6 +462,13 @@ class Server {
   /// no live resources. A push manager assigns this to fan-out push
   /// notifications to registered app-servers.
   void Function(String userBare, Element stanza)? onOfflineMessage;
+
+  /// XEP-0357 fine-grained hook: invoked once per registered push binding
+  /// for an offline message. Receives the recipient bare JID, the
+  /// binding (push service JID + node + optional publish-options form),
+  /// and the original stanza.
+  void Function(String userBare, PushBinding binding, Element stanza)?
+      onPushNotification;
 
   /// Server-targeted IQ hook: invoked at the top of the server IQ
   /// dispatcher. Return `true` to claim the IQ (the server will not run
@@ -865,6 +873,7 @@ class Server {
             offlineStore.enqueue(bareKey, stanza);
             onOfflineMessage?.call(bareKey, stanza);
             events.emit('offline', stanza);
+            _firePush(bareKey, stanza);
           } else {
             events.emit('drop', stanza);
           }
@@ -1173,6 +1182,17 @@ class Server {
     final carbonsDisable = iq.getChild('disable', nsCarbons2);
     if (carbonsDisable != null && type == 'set') {
       _setCarbons(from, id, false);
+      return;
+    }
+
+    final pushEnable = iq.getChild('enable', nsPush);
+    if (pushEnable != null && type == 'set') {
+      _enablePush(from, id, pushEnable);
+      return;
+    }
+    final pushDisable = iq.getChild('disable', nsPush);
+    if (pushDisable != null && type == 'set') {
+      _disablePush(from, id, pushDisable);
       return;
     }
 
@@ -2388,6 +2408,66 @@ class Server {
     _replyEmptyResult(from, id);
   }
 
+  // -- XEP-0357 push notifications ----------------------------------------
+
+  final Map<String, List<PushBinding>> _pushBindings = {};
+
+  /// XEP-0357: enabled push bindings (service JID + node, with optional
+  /// XEP-0004 publish-options form) registered by [bareJid].
+  List<PushBinding> pushBindings(String bareJid) =>
+      List.unmodifiable(_pushBindings[bareJid] ?? const []);
+
+  void _enablePush(JID from, String id, Element el) {
+    final svc = el.attrs['jid'];
+    final node = el.attrs['node'];
+    if (svc == null || svc.isEmpty || node == null || node.isEmpty) {
+      _replyIqError(from, id, 'bad-request', 'modify');
+      return;
+    }
+    final bare = from.bare().toString();
+    final list = _pushBindings.putIfAbsent(bare, () => []);
+    // Replace any existing binding with the same (jid, node) pair.
+    list.removeWhere((b) => b.service == svc && b.node == node);
+    list.add(PushBinding(service: svc, node: node, form: el.getChild('x', nsXData)));
+    _replyEmptyResult(from, id);
+  }
+
+  void _disablePush(JID from, String id, Element el) {
+    final svc = el.attrs['jid'];
+    if (svc == null || svc.isEmpty) {
+      _replyIqError(from, id, 'bad-request', 'modify');
+      return;
+    }
+    final node = el.attrs['node'];
+    final bare = from.bare().toString();
+    final list = _pushBindings[bare];
+    if (list != null) {
+      if (node == null || node.isEmpty) {
+        list.removeWhere((b) => b.service == svc);
+      } else {
+        list.removeWhere((b) => b.service == svc && b.node == node);
+      }
+      if (list.isEmpty) _pushBindings.remove(bare);
+    }
+    _replyEmptyResult(from, id);
+  }
+
+  /// XEP-0357 §6: dispatch a push notification per binding for
+  /// [recipientBare] after [stanza] was enqueued offline.
+  void _firePush(String recipientBare, Element stanza) {
+    final list = _pushBindings[recipientBare];
+    if (list == null || list.isEmpty) return;
+    for (final b in list) {
+      events.emit('push', {
+        'recipient': recipientBare,
+        'service': b.service,
+        'node': b.node,
+        'stanza': stanza,
+      });
+      onPushNotification?.call(recipientBare, b, stanza);
+    }
+  }
+
   /// Decide whether [msg] is eligible for carbon forking and, if so,
   /// fork sent/received copies to other carbon-enabled resources.
   ///
@@ -2993,4 +3073,13 @@ class Server {
       }
     }
   }
+}
+
+/// XEP-0357 push-notification binding registered by a client via
+/// <enable xmlns='urn:xmpp:push:0' jid='\' node='\'/>.
+class PushBinding {
+  PushBinding({required this.service, required this.node, this.form});
+  final String service;
+  final String node;
+  final Element? form;
 }

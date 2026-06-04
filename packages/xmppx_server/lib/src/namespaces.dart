@@ -81,4 +81,5 @@ const String nsJingleFt = 'urn:xmpp:jingle:apps:file-transfer:5';
 const String nsJingleRtp = 'urn:xmpp:jingle:apps:rtp:1';
 const String nsJingleIceUdp = 'urn:xmpp:jingle:transports:ice-udp:1';
 const String nsJingleS5b = 'urn:xmpp:jingle:transports:s5b:1';
+const String nsPush = 'urn:xmpp:push:0';
 const String nsJingleIbb = 'urn:xmpp:jingle:transports:ibb:1';
