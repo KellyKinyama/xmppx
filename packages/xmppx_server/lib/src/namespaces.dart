@@ -16,6 +16,7 @@ const String nsPubsubOwner = 'http://jabber.org/protocol/pubsub#owner';
 const String nsPing = 'urn:xmpp:ping';
 const String nsPars = 'urn:xmpp:pars:0';
 const String nsSos = 'urn:xmpp:sos:0';
+const String nsEventLog = 'urn:xmpp:eventlog';
 const String nsDiscoInfo = 'http://jabber.org/protocol/disco#info';
 const String nsDiscoItems = 'http://jabber.org/protocol/disco#items';
 const String nsCaps = 'http://jabber.org/protocol/caps';

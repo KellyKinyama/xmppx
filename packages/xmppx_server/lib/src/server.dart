@@ -1621,6 +1621,51 @@ class Server {
             : 'outage status cleared');
   }
 
+  /// XEP-0337 Event Logging: render [log] as a `<message type='headline'>`
+  /// containing `<log xmlns='urn:xmpp:eventlog'/>` and deliver one copy
+  /// to every admin bare JID that currently has at least one active
+  /// session. Also emits the rendered stanza on the server's `'log'`
+  /// event so out-of-band sinks (file, syslog, SIEM) can subscribe.
+  /// Returns the number of admin sessions the message was delivered to.
+  int logEvent(EventLog log) {
+    Element build(String? to) {
+      final attrs = <String, String>{
+        'from': domain,
+        'type': 'headline',
+        if (to != null) 'to': to,
+      };
+      final msg = Element('message', attrs);
+      msg.c('log', <String, String>{
+        'xmlns': nsEventLog,
+        'id': log.id,
+        'timestamp': log.timestamp.toUtc().toIso8601String(),
+        if (log.type != null) 'type': log.type!,
+        if (log.level != null) 'level': log.level!,
+        if (log.object != null) 'object': log.object!,
+        if (log.subject != null) 'subject': log.subject!,
+        if (log.facility != null) 'facility': log.facility!,
+        if (log.module != null) 'module': log.module!,
+      });
+      for (final entry in log.tags.entries) {
+        msg.c('tag', {'name': entry.key, 'value': entry.value});
+      }
+      if (log.message != null) {
+        msg.c('body').t(log.message!);
+      }
+      return msg;
+    }
+
+    events.emit('log', build(null));
+    var delivered = 0;
+    for (final admin in admins) {
+      final list = _sessions[admin];
+      if (list == null || list.isEmpty) continue;
+      _deliverToJid(parseJid(admin), build(admin));
+      delivered += list.length;
+    }
+    return delivered;
+  }
+
   /// XEP-0157 server-info form. Appended to the server's disco#info
   /// reply when any contact-address field is configured.
   void _appendServerInfoForm(Element query) {
@@ -4845,4 +4890,39 @@ class PushBinding {
   final String service;
   final String node;
   final Element? form;
+}
+
+/// XEP-0337 Event Logging payload. Passed to [Server.logEvent], which
+/// renders it as a `<log xmlns='urn:xmpp:eventlog'/>` element and
+/// fans it out to admins as a `<message type='headline'>`. All
+/// attributes besides [id] and [timestamp] are optional and omitted
+/// from the wire form when null.
+class EventLog {
+  EventLog({
+    required this.id,
+    required this.timestamp,
+    this.type,
+    this.level,
+    this.object,
+    this.subject,
+    this.facility,
+    this.module,
+    this.message,
+    this.tags = const <String, String>{},
+  });
+  final String id;
+  final DateTime timestamp;
+
+  /// XEP-0337 §4.1 event class (e.g. 'monitor', 'control', 'security').
+  final String? type;
+
+  /// XEP-0337 §4.1 severity ('emerg', 'alert', 'crit', 'err', 'warning',
+  /// 'notice', 'info', 'debug').
+  final String? level;
+  final String? object;
+  final String? subject;
+  final String? facility;
+  final String? module;
+  final String? message;
+  final Map<String, String> tags;
 }
