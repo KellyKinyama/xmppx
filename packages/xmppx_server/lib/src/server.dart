@@ -2562,6 +2562,165 @@ class Server {
             return null;
           },
         ),
+        AdHocCommand(
+          node: '$nsAdmin#change-user-password',
+          name: 'Change User Password',
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t('Changing a User Password');
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjid',
+                'type': 'jid-single',
+                'label': 'The account for which the password will be changed',
+              }).c('required');
+              form.c('field', {
+                'var': 'password',
+                'type': 'text-private',
+                'label': 'The new password for this account',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final fields = _formFields(submit);
+            final jidStr = fields['accountjid']?.firstOrNull ?? '';
+            final pass = fields['password']?.firstOrNull ?? '';
+            if (jidStr.isEmpty || pass.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'accountjid and password are required');
+            }
+            final JID pj;
+            try {
+              pj = parseJid(jidStr);
+            } catch (_) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'invalid accountjid');
+            }
+            if (pj.domain != domain) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'accountjid must be on $domain');
+            }
+            if (!userStore.setPassword(pj.local, pass)) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'no such account or store is read-only');
+            }
+            return AdHocResult.completed(
+                noteType: 'info',
+                noteText: 'password changed for ${pj.bare()}');
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-user-roster',
+          name: "Get User's Roster",
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t("Getting a User's Roster");
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjid',
+                'type': 'jid-single',
+                'label': 'The account whose roster will be retrieved',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final jidStr =
+                _formFields(submit)['accountjid']?.firstOrNull ?? '';
+            if (jidStr.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'accountjid is required');
+            }
+            final JID pj;
+            try {
+              pj = parseJid(jidStr);
+            } catch (_) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'invalid accountjid');
+            }
+            if (pj.domain != domain) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'accountjid must be on $domain');
+            }
+            final items = rosterStore.get(pj.bare().toString());
+            final q = Element('query', {'xmlns': nsRoster});
+            for (final it in items) {
+              q.appendChild(it.toXml());
+            }
+            return AdHocResult.completed(payload: q);
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-user-lastlogin',
+          name: "Get User's Last Login Time",
+          adminOnly: true,
+          executeStaged: (from, cmd, action, sid) {
+            final submit = cmd.getChild('x', nsXData);
+            if (submit == null || submit.attrs['type'] != 'submit') {
+              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+              form.c('title').t("Getting User's Last Login Time");
+              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                  .c('value')
+                  .t(nsAdmin);
+              form.c('field', {
+                'var': 'accountjid',
+                'type': 'jid-single',
+                'label': 'The account for which the last login time will be retrieved',
+              }).c('required');
+              return AdHocResult.executing(
+                  payload: form, defaultAction: 'complete');
+            }
+            final jidStr =
+                _formFields(submit)['accountjid']?.firstOrNull ?? '';
+            if (jidStr.isEmpty) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'accountjid is required');
+            }
+            final JID pj;
+            try {
+              pj = parseJid(jidStr);
+            } catch (_) {
+              return AdHocResult.completed(
+                  noteType: 'error', noteText: 'invalid accountjid');
+            }
+            if (pj.domain != domain) {
+              return AdHocResult.completed(
+                  noteType: 'error',
+                  noteText: 'accountjid must be on $domain');
+            }
+            final bare = pj.bare().toString();
+            final online = _sessions[bare]?.isNotEmpty ?? false;
+            final last = _lastLogout[bare];
+            final value = online
+                ? 'online'
+                : (last?.toUtc().toIso8601String() ?? 'never');
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            x.c('field', {
+              'var': 'lastlogin',
+              'label': 'Last login (or "online" / "never")',
+            }).c('value').t(value);
+            return AdHocResult.completed(payload: x);
+          },
+        ),
       ];
 
   /// Shared form-render / form-process for #set-motd and #edit-motd.

@@ -218,6 +218,14 @@ class _SqliteUserStore implements UserStore {
     _db.execute('DELETE FROM users WHERE user = ?', [user]);
     return true;
   }
+
+  @override
+  bool setPassword(String user, String password) {
+    if (!exists(user)) return false;
+    _db.execute('UPDATE users SET password = ? WHERE user = ?',
+        [password, user]);
+    return true;
+  }
 }
 
 // -- roster ---------------------------------------------------------------

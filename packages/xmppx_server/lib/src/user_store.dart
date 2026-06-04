@@ -50,6 +50,11 @@ abstract class UserStore {
   /// Default no-op (false) for read-only / external stores.
   bool deleteUser(String user) => false;
 
+  /// Replace [user]'s password with [password]. Returns true iff the
+  /// account existed and was updated. Default no-op (false) for
+  /// read-only / external stores. Used by XEP-0133 #change-user-password.
+  bool setPassword(String user, String password) => false;
+
   /// In-memory store. [users] maps `user` (bare local part) → password.
   factory UserStore.inMemory(Map<String, String> users) =>
       _InMemoryUserStore(Map.of(users));
@@ -109,6 +114,13 @@ class _InMemoryUserStore implements UserStore {
     if (!_users.containsKey(user)) return false;
     _users.remove(user);
     _fastTokens.remove(user);
+    return true;
+  }
+
+  @override
+  bool setPassword(String user, String password) {
+    if (!_users.containsKey(user)) return false;
+    _users[user] = password;
     return true;
   }
 }
