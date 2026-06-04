@@ -2721,6 +2721,74 @@ class Server {
             return AdHocResult.completed(payload: x);
           },
         ),
+        AdHocCommand(
+          node: '$nsAdmin#get-registered-users-list',
+          name: 'Get List of Registered Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final users = userStore.listUsers().toList()..sort();
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            final field = x.c('field', {
+              'var': 'registereduserjids',
+              'label': 'The list of registered users',
+              'type': 'jid-multi',
+            });
+            for (final u in users) {
+              field.c('value').t('$u@$domain');
+            }
+            return x;
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-active-users-num',
+          name: 'Get Number of Active Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final n = _sessions.length;
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            x.c('field', {
+              'var': 'activeuserstotal',
+              'label': 'Number of active users',
+            }).c('value').t('$n');
+            return x;
+          },
+        ),
+        AdHocCommand(
+          node: '$nsAdmin#get-active-users-list',
+          name: 'Get List of Active Users',
+          adminOnly: true,
+          execute: (_, __) {
+            final jids = _sessions.keys.toList()..sort();
+            final x = Element('x', {
+              'xmlns': nsXData,
+              'type': 'result',
+            });
+            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+                .c('value')
+                .t(nsAdmin);
+            final field = x.c('field', {
+              'var': 'activeuserjids',
+              'label': 'The list of active users',
+              'type': 'jid-multi',
+            });
+            for (final j in jids) {
+              field.c('value').t(j);
+            }
+            return x;
+          },
+        ),
       ];
 
   /// Shared form-render / form-process for #set-motd and #edit-motd.
