@@ -2174,6 +2174,7 @@ class Server {
       final fwd = result.c('forwarded', {'xmlns': nsForward});
       fwd.c('delay', {
         'xmlns': nsOfflineDelay,
+        'from': domain,
         'stamp': entry.timestamp.toIso8601String(),
       });
       final inner = _cloneElement(entry.stanza);
@@ -2581,6 +2582,13 @@ class Server {
         if (s != null) {
           for (final m in queued) {
             m.attrs['to'] = from.toString();
+            // XEP-0203 §4.1: 'from' identifies the entity that delayed
+            // delivery — here, this server — so the client can tell
+            // it apart from in-line client-set delays.
+            final delay = m.getChild('delay', nsOfflineDelay);
+            if (delay != null && delay.attrs['from'] == null) {
+              delay.attrs['from'] = domain;
+            }
             unawaited(s.deliver(m));
           }
         }
