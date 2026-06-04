@@ -13,6 +13,20 @@ import 'package:xmppx_jid/xmppx_jid.dart' show parseJid;
 import 'package:xmppx_quic/xmppx_quic.dart';
 import 'package:xmppx_server/xmppx_server.dart';
 
+/// Locate the shared self-signed cert+key bundle (lives in
+/// packages/xmppx_server/test/certs) regardless of whether the test
+/// runner CWD is the package or the monorepo root.
+String _certDir() {
+  for (final p in const [
+    '../xmppx_server/test/certs',
+    'packages/xmppx_server/test/certs',
+    'test/certs',
+  ]) {
+    if (Directory(p).existsSync()) return p;
+  }
+  throw StateError('xmppx_server test certs not found from ${Directory.current.path}');
+}
+
 void main() {
   group('XEP-0156 host-meta.json discovery', () {
     late HttpServer http;
@@ -21,8 +35,8 @@ void main() {
 
     setUp(() async {
       final ctx = SecurityContext(withTrustedRoots: false)
-        ..useCertificateChain('../xmppx_server/test/certs/cert.pem')
-        ..usePrivateKey('../xmppx_server/test/certs/key.pem');
+        ..useCertificateChain('${_certDir()}/cert.pem')
+        ..usePrivateKey('${_certDir()}/key.pem');
       http = await HttpServer.bindSecure('127.0.0.1', 0, ctx);
       http.listen((req) async {
         if (req.uri.path == '/.well-known/host-meta.json' &&
