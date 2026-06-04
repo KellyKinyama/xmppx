@@ -2891,8 +2891,15 @@ class Server {
     if (mtype != null && mtype != 'chat' && mtype != 'normal') return;
     // Body-less stanzas are skipped by default (XEP-0280 §5 carbon-eligible
     // heuristic), but an explicit XEP-0334 <store/> hint forces a carbon
-    // copy even for body-less payloads like XEP-0444 reactions.
-    if (msg.getChildText('body') == null && !_hasHint(msg, 'store')) return;
+    // copy even for body-less payloads like XEP-0444 reactions. XEP-0353
+    // §6.2 additionally requires that Jingle Message Initiation stanzas
+    // (propose/proceed/reject/retract/ringing) always be carbon-eligible
+    // so other resources can update their call state.
+    if (msg.getChildText('body') == null &&
+        !_hasHint(msg, 'store') &&
+        !_hasJmiChild(msg)) {
+      return;
+    }
     // Already a carbon (avoid loops).
     if (msg.getChild('received', nsCarbons2) != null ||
         msg.getChild('sent', nsCarbons2) != null) {
@@ -2975,6 +2982,16 @@ class Server {
   // direct child <[name] xmlns='urn:xmpp:hints'/>.
   bool _hasHint(Element msg, String name) =>
       msg.getChild(name, nsHints) != null;
+
+  // XEP-0353 §6.2: a message is JMI-bearing iff it has any direct
+  // child in the urn:xmpp:jingle-message:0 namespace. Such messages
+  // are always carbon-eligible regardless of body/hint heuristics.
+  bool _hasJmiChild(Element msg) {
+    for (final c in msg.childElements) {
+      if (c.getNS() == nsJingleMsg) return true;
+    }
+    return false;
+  }
 
   // -- shared roster groups (Openfire-style) ------------------------------
 
