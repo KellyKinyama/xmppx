@@ -2197,6 +2197,15 @@ class Server {
     final outQ = reply.c('query', {'xmlns': nsPrivate});
     for (final probe in query.children.whereType<Element>()) {
       final xmlns = probe.attrs['xmlns'] ?? '';
+      // XEP-0411: synthesize legacy <storage xmlns='storage:bookmarks'>
+      // from the modern PEP bookmarks:1 node if it has any items.
+      if (probe.name == 'storage' && xmlns == nsBookmarks1) {
+        final syn = _legacyBookmarksFromPep(ownerBare);
+        if (syn != null) {
+          outQ.appendChild(syn);
+          continue;
+        }
+      }
       final stored = privateXmlStore.get(ownerBare, probe.name, xmlns);
       if (stored != null) {
         outQ.appendChild(_cloneElement(stored));
@@ -2212,9 +2221,83 @@ class Server {
     final ownerBare = owner.bare().toString();
     for (final item in query.children.whereType<Element>()) {
       privateXmlStore.put(ownerBare, _cloneElement(item));
+      // XEP-0411: mirror legacy bookmark sets into the PEP bookmarks:1
+      // node so XEP-0402 clients see the same conference list.
+      if (item.name == 'storage' && item.attrs['xmlns'] == nsBookmarks1) {
+        _legacyBookmarksToPep(owner, ownerBare, item);
+      }
     }
     _replyEmptyResult(owner, id);
   }
+
+  /// XEP-0411: build a `<storage xmlns='storage:bookmarks'>` element
+  /// from the user's PEP bookmarks:1 items. Returns `null` when the
+  /// PEP node is empty (caller falls back to direct private XML).
+  Element? _legacyBookmarksFromPep(String ownerBare) {
+    final items =
+        pepStore.items(ownerBare: ownerBare, node: nsBookmarks2);
+    if (items.isEmpty) return null;
+    final storage = Element('storage', {'xmlns': nsBookmarks1});
+    for (final it in items) {
+      final src = it.payload;
+      if (src.name != 'conference') continue;
+      final dst = Element('conference', {
+        'jid': it.id,
+        if (src.attrs['name'] != null) 'name': src.attrs['name']!,
+        if (src.attrs['autojoin'] != null)
+          'autojoin': src.attrs['autojoin']!,
+      });
+      final nick = src.getChildText('nick');
+      if (nick != null && nick.isNotEmpty) dst.c('nick').t(nick);
+      final pw = src.getChildText('password');
+      if (pw != null && pw.isNotEmpty) dst.c('password').t(pw);
+      storage.appendChild(dst);
+    }
+    return storage;
+  }
+
+  /// XEP-0411: write each `<conference jid name autojoin>` child of a
+  /// legacy `<storage/>` set into the modern PEP bookmarks:1 node,
+  /// retracting any conferences that disappeared from the new set
+  /// (legacy private-XML semantics replace the whole list).
+  void _legacyBookmarksToPep(JID owner, String ownerBare, Element storage) {
+    final wanted = <String, Element>{};
+    for (final c in storage.getChildren('conference')) {
+      final jid = c.attrs['jid'];
+      if (jid == null || !_isValidJid(jid)) continue;
+      final payload = Element('conference', {
+        'xmlns': nsBookmarks2,
+        if (c.attrs['name'] != null) 'name': c.attrs['name']!,
+        if (c.attrs['autojoin'] != null) 'autojoin': c.attrs['autojoin']!,
+      });
+      final nick = c.getChildText('nick');
+      if (nick != null && nick.isNotEmpty) payload.c('nick').t(nick);
+      final pw = c.getChildText('password');
+      if (pw != null && pw.isNotEmpty) payload.c('password').t(pw);
+      wanted[jid] = payload;
+    }
+    final existing =
+        pepStore.items(ownerBare: ownerBare, node: nsBookmarks2);
+    for (final it in existing) {
+      if (!wanted.containsKey(it.id)) {
+        pepStore.retract(
+          ownerBare: ownerBare,
+          node: nsBookmarks2,
+          itemId: it.id,
+        );
+      }
+    }
+    wanted.forEach((jid, payload) {
+      pepStore.publish(
+        ownerBare: ownerBare,
+        node: nsBookmarks2,
+        itemId: jid,
+        payload: payload,
+      );
+      _broadcastPepEvent(owner, nsBookmarks2, jid, payload);
+    });
+  }
+
 
   // -- MAM (XEP-0313 v2, minimal: no RSM, optional 'with' filter) ---------
 
