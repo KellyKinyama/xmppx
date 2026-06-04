@@ -40,6 +40,7 @@ class MucRoomConfig {
     this.changeSubjectByAll = true,
     this.maxHistoryMessages = 20,
     this.maxMamMessages = 1000,
+    this.moderated = false,
   });
 
   String name;
@@ -54,6 +55,10 @@ class MucRoomConfig {
   /// XEP-0313 (MAM) per-room archive ring buffer size. Set to 0 to
   /// disable archiving for the room.
   int maxMamMessages;
+
+  /// XEP-0045 §8.6: a moderated room admits non-admins as visitors
+  /// (role=visitor) who require explicit voice grant to speak.
+  bool moderated;
 }
 
 /// XEP-0045 (Multi-User Chat) service.
@@ -97,6 +102,10 @@ class MucService {
     return Map.unmodifiable(r.affiliations);
   }
 
+  /// Current dynamic role of [nick] in [roomBareJid], or null if absent.
+  String? roleOfNick(String roomBareJid, String nick) =>
+      _rooms[roomBareJid]?.byNick[nick]?.role;
+
   String subjectOf(String roomBareJid) =>
       _rooms[roomBareJid]?.subject ?? '';
 
@@ -124,6 +133,9 @@ class MucService {
     });
     q.c('feature', {
       'var': r.config.membersOnly ? 'muc_membersonly' : 'muc_open',
+    });
+    q.c('feature', {
+      'var': r.config.moderated ? 'muc_moderated' : 'muc_unmoderated',
     });
     q.c('feature', {'var': nsOccupantId});
     if (r.config.maxMamMessages > 0) {
@@ -270,8 +282,8 @@ class MucService {
     }
 
     final aff = room.affiliations[senderBare] ?? MucAffiliation.none;
-    final role = _roleFor(aff);
-    final occupant = _Occupant(nick: nick, fullJid: from);
+    final role = _initialRoleFor(room, aff);
+    final occupant = _Occupant(nick: nick, fullJid: from)..role = role;
     room.byNick[nick] = occupant;
     room.byFullJid[from.toString()] = occupant;
 
@@ -287,7 +299,7 @@ class MucService {
           occupant: o,
           to: from,
           affiliation: oAff,
-          role: _roleFor(oAff),
+          role: o.role,
           selfCode: false,
         ),
       );
@@ -332,6 +344,16 @@ class MucService {
       default:
         return MucRole.participant;
     }
+  }
+
+  /// Initial role at join time, factoring in XEP-0045 §8.6 moderated
+  /// rooms: non-admins enter as visitors and require voice.
+  String _initialRoleFor(_Room room, String affiliation) {
+    final base = _roleFor(affiliation);
+    if (room.config.moderated && base == MucRole.participant) {
+      return MucRole.visitor;
+    }
+    return base;
   }
 
   Element _buildOccupantPresence({
@@ -740,6 +762,19 @@ class MucService {
         }
         _changeAffiliation(room, targetJid, newAff, reason, deliver);
       } else if (newRole != null) {
+        // Role changes (grant/revoke voice, moderator, kick) require
+        // the sender to be a moderator IN the room right now.
+        final senderOcc = _findOccupantByBareJid(room, senderBare);
+        final isMod = senderOcc?.role == MucRole.moderator;
+        if (!isMod) {
+          _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+          return true;
+        }
+        // Only owners may grant/revoke moderator role.
+        if (newRole == MucRole.moderator && !isOwner) {
+          _sendIqError(toJid, from, id, 'forbidden', 'auth', deliver);
+          return true;
+        }
         if (targetNick == null || targetNick.isEmpty) {
           _sendIqError(toJid, from, id, 'bad-request', 'modify', deliver);
           return true;
@@ -760,6 +795,7 @@ class MucService {
     void Function(JID, Element) deliver,
   ) {
     final aff = filter.attrs['affiliation'];
+    final reqRole = filter.attrs['role'];
     final iq = Element('iq', {
       'from': toJid.bare().toString(),
       'to': from.toString(),
@@ -771,6 +807,16 @@ class MucService {
       room.affiliations.forEach((j, a) {
         if (a == aff) q.c('item', {'affiliation': a, 'jid': j});
       });
+    } else if (reqRole != null) {
+      for (final o in room.byNick.values) {
+        if (o.role == reqRole) {
+          q.c('item', {
+            'role': o.role,
+            'nick': o.nick,
+            'jid': o.fullJid.toString(),
+          });
+        }
+      }
     }
     deliver(from, iq);
   }
@@ -796,7 +842,9 @@ class MucService {
     } else {
       for (final o in room.byNick.values) {
         if (o.fullJid.bare().toString() == targetBare) {
-          _broadcastItemUpdate(room, o, newAff, _roleFor(newAff), deliver);
+          final newRole = _roleFor(newAff);
+          o.role = newRole;
+          _broadcastItemUpdate(room, o, newAff, newRole, deliver);
         }
       }
     }
@@ -817,7 +865,15 @@ class MucService {
     }
     final aff = room.affiliations[occ.fullJid.bare().toString()] ??
         MucAffiliation.none;
+    occ.role = newRole;
     _broadcastItemUpdate(room, occ, aff, newRole, deliver);
+  }
+
+  _Occupant? _findOccupantByBareJid(_Room room, String bareJid) {
+    for (final o in room.byNick.values) {
+      if (o.fullJid.bare().toString() == bareJid) return o;
+    }
+    return null;
   }
 
   void _broadcastItemUpdate(
@@ -1438,6 +1494,10 @@ class _Occupant {
   final String nick;
   final JID fullJid;
   final String occupantId;
+
+  /// XEP-0045 role assigned for the duration of this session. Mutated
+  /// by moderator role-change IQs (grant/revoke voice, moderator, etc.).
+  String role = MucRole.participant;
 
   static int _seq = 0;
   static String _genOccupantId() {
