@@ -37,3 +37,4 @@ workspace:
   - packages/xmppx_admin
   - packages/xmppx_ldap
   - packages/xmppx_cluster
+  - packages/xmppx_user_search

@@ -1,0 +1,25 @@
+name: xmppx_user_search
+description: >-
+  XEP-0055 Jabber Search component for xmppx. Answers
+  `<iq><query xmlns='jabber:iq:search'/></iq>` on a configured
+  sub-domain (e.g. `search.example.com`), supporting both the legacy
+  field form and the XEP-0004 data-form variant.
+version: 0.0.1
+homepage: https://github.com/xmppx/xmppx
+repository: https://github.com/xmppx/xmppx
+publish_to: none
+
+environment:
+  sdk: ^3.6.0
+
+resolution: workspace
+
+dependencies:
+  xmppx_jid: any
+  xmppx_server: any
+  xmppx_xml: any
+
+dev_dependencies:
+  test: ^1.25.0
+  lints: ^5.0.0
+  xmppx_client: any
