@@ -394,6 +394,8 @@ class Server {
     nsAvatarData,
     nsAvatarMetadata,
     '$nsAvatarMetadata+notify',
+    nsMdsDisplayed,
+    '$nsMdsDisplayed+notify',
     if (inBandRegistration) nsRegister,
   ];
 
@@ -1639,6 +1641,27 @@ class Server {
       if (node == nsBookmarks2) {
         if (payload.name != 'conference' ||
             payload.attrs['xmlns'] != nsBookmarks2) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+        if (!_isValidJid(itemId)) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+      }
+      // XEP-0490 §4: mds:displayed:0 node accepts only <displayed
+      // xmlns='urn:xmpp:mds:displayed:0'><stanza-id .../></displayed>
+      // items whose id is the conversation's bare JID.
+      if (node == nsMdsDisplayed) {
+        if (payload.name != 'displayed' ||
+            payload.attrs['xmlns'] != nsMdsDisplayed) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+        final sid = payload.getChild('stanza-id', nsSid);
+        if (sid == null ||
+            (sid.attrs['id']?.isEmpty ?? true) ||
+            (sid.attrs['by']?.isEmpty ?? true)) {
           _replyIqError(from, id, 'bad-request', 'modify');
           return;
         }

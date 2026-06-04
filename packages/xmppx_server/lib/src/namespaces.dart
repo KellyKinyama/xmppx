@@ -87,3 +87,4 @@ const String nsBookmarks2 = 'urn:xmpp:bookmarks:1';
 const String nsBookmarks1 = 'storage:bookmarks';
 const String nsAvatarData = 'urn:xmpp:avatar:data';
 const String nsAvatarMetadata = 'urn:xmpp:avatar:metadata';
+const String nsMdsDisplayed = 'urn:xmpp:mds:displayed:0';
