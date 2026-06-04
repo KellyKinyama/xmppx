@@ -33,6 +33,13 @@ abstract class PepStore {
     required String itemId,
   });
 
+  /// Remove every item from [node] but keep the node itself. Returns
+  /// true if the node existed.
+  bool purge({required String ownerBare, required String node});
+
+  /// Delete [node] entirely. Returns true if it existed.
+  bool deleteNode({required String ownerBare, required String node});
+
   /// All node names ever published-to by [ownerBare].
   List<String> nodes(String ownerBare);
 
@@ -93,6 +100,21 @@ class _InMemoryPepStore implements PepStore {
     final before = list.length;
     list.removeWhere((e) => e.id == itemId);
     return list.length != before;
+  }
+
+  @override
+  bool purge({required String ownerBare, required String node}) {
+    final list = _data[ownerBare]?[node];
+    if (list == null) return false;
+    list.clear();
+    return true;
+  }
+
+  @override
+  bool deleteNode({required String ownerBare, required String node}) {
+    final byNode = _data[ownerBare];
+    if (byNode == null) return false;
+    return byNode.remove(node) != null;
   }
 
   @override

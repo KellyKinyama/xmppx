@@ -716,7 +716,8 @@ class Server {
       // the sender's own bare JID. Rewrite and fall through so the
       // bare-user-JID pubsub interceptor below handles it.
       if (stanza.name == 'iq' &&
-          stanza.getChild('pubsub', nsPubsub) != null) {
+          (stanza.getChild('pubsub', nsPubsub) != null ||
+              stanza.getChild('pubsub', nsPubsubOwner) != null)) {
         stanza.attrs['to'] = from.bare().toString();
       } else {
         _handleServerTargeted(stanza, from);
@@ -789,6 +790,25 @@ class Server {
       if (ps != null) {
         _handlePep(from, stanza, toJid, ps);
         return;
+      }
+      final psOwner = stanza.getChild('pubsub', nsPubsubOwner);
+      if (psOwner != null) {
+        _handlePep(from, stanza, toJid, psOwner);
+        return;
+      }
+      // XEP-0030 disco against a bare user JID: list PEP nodes (items)
+      // or describe a specific PEP node (info with node=).
+      if (t == 'get') {
+        final di = stanza.getChild('query', nsDiscoInfo);
+        if (di != null && (di.attrs['node']?.isNotEmpty ?? false)) {
+          _replyPepDiscoInfo(from, stanza, toJid, di.attrs['node']!);
+          return;
+        }
+        final dit = stanza.getChild('query', nsDiscoItems);
+        if (dit != null && (dit.attrs['node']?.isEmpty ?? true)) {
+          _replyPepDiscoItems(from, stanza, toJid);
+          return;
+        }
       }
     }
 
@@ -1432,6 +1452,66 @@ class Server {
     final type = iq.attrs['type'];
     final ownerBare = owner.bare().toString();
     final fromBare = from.bare().toString();
+    final isOwnerNs = pubsub.attrs['xmlns'] == nsPubsubOwner;
+
+    if (isOwnerNs) {
+      // pubsub#owner: delete, purge — owner-only.
+      if (fromBare != ownerBare) {
+        _replyIqError(from, id, 'forbidden', 'auth');
+        return;
+      }
+      if (type != 'set' && type != 'get') {
+        _replyIqError(from, id, 'bad-request', 'modify');
+        return;
+      }
+      final delete = pubsub.getChild('delete');
+      if (type == 'set' && delete != null) {
+        final node = delete.attrs['node'];
+        if (node == null || node.isEmpty) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+        pepStore.deleteNode(ownerBare: ownerBare, node: node);
+        _replyEmptyResult(from, id);
+        _broadcastPepNodeDeleted(owner, node);
+        return;
+      }
+      final purge = pubsub.getChild('purge');
+      if (type == 'set' && purge != null) {
+        final node = purge.attrs['node'];
+        if (node == null || node.isEmpty) {
+          _replyIqError(from, id, 'bad-request', 'modify');
+          return;
+        }
+        pepStore.purge(ownerBare: ownerBare, node: node);
+        _replyEmptyResult(from, id);
+        return;
+      }
+      if (type == 'get' && pubsub.getChild('affiliations') != null) {
+        final reply = Element('iq', {
+          'type': 'result',
+          'id': id,
+          'from': ownerBare,
+          'to': from.toString(),
+        });
+        final out = reply.c('pubsub', {'xmlns': nsPubsubOwner})
+          ..c('affiliations');
+        for (final node in pepStore.nodes(ownerBare)) {
+          out.children
+              .whereType<Element>()
+              .first
+              .c('affiliation', {
+                'jid': ownerBare,
+                'affiliation': 'owner',
+                'node': node,
+              });
+        }
+        _deliverToJid(from, reply);
+        return;
+      }
+      _replyIqError(from, id, 'feature-not-implemented', 'cancel');
+      return;
+    }
 
     final publish = pubsub.getChild('publish');
     if (type == 'set' && publish != null) {
@@ -1532,6 +1612,42 @@ class Server {
       return;
     }
 
+    // XEP-0060 §5.6 / §5.7: requesting our own subscriptions or
+    // affiliations. For a minimal PEP service we report no
+    // subscriptions and `owner` affiliation for every node the
+    // requester actually owns.
+    if (type == 'get' && pubsub.getChild('subscriptions') != null) {
+      final reply = Element('iq', {
+        'type': 'result',
+        'id': id,
+        'from': ownerBare,
+        'to': from.toString(),
+      });
+      reply.c('pubsub', {'xmlns': nsPubsub}).c('subscriptions');
+      _deliverToJid(from, reply);
+      return;
+    }
+    if (type == 'get' && pubsub.getChild('affiliations') != null) {
+      final reply = Element('iq', {
+        'type': 'result',
+        'id': id,
+        'from': ownerBare,
+        'to': from.toString(),
+      });
+      final affs =
+          reply.c('pubsub', {'xmlns': nsPubsub}).c('affiliations');
+      if (fromBare == ownerBare) {
+        for (final node in pepStore.nodes(ownerBare)) {
+          affs.c('affiliation', {
+            'node': node,
+            'affiliation': 'owner',
+          });
+        }
+      }
+      _deliverToJid(from, reply);
+      return;
+    }
+
     _replyIqError(from, id, 'feature-not-implemented', 'cancel');
   }
 
@@ -1547,6 +1663,106 @@ class Server {
       }
     }
     return false;
+  }
+
+  void _replyPepDiscoInfo(
+      JID requester, Element iq, JID owner, String node) {
+    final id = iq.attrs['id'] ?? '';
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': owner.bare().toString(),
+      'to': requester.toString(),
+    });
+    final q = reply.c('query', {'xmlns': nsDiscoInfo, 'node': node});
+    q.c('identity', {'category': 'pubsub', 'type': 'leaf'});
+    q.c('feature', {'var': nsPubsub});
+    q.c('feature', {'var': '$nsPubsub#publish'});
+    q.c('feature', {'var': '$nsPubsub#persistent-items'});
+    _deliverToJid(requester, reply);
+  }
+
+  void _replyPepDiscoItems(JID requester, Element iq, JID owner) {
+    final id = iq.attrs['id'] ?? '';
+    final ownerBare = owner.bare().toString();
+    final reply = Element('iq', {
+      'type': 'result',
+      'id': id,
+      'from': ownerBare,
+      'to': requester.toString(),
+    });
+    final q = reply.c('query', {'xmlns': nsDiscoItems});
+    if (_canSeePep(
+        ownerBare: ownerBare,
+        requesterBare: requester.bare().toString())) {
+      for (final node in pepStore.nodes(ownerBare)) {
+        q.c('item', {'jid': ownerBare, 'node': node});
+      }
+    }
+    _deliverToJid(requester, reply);
+  }
+
+  void _broadcastPepNodeDeleted(JID owner, String node) {
+    final ownerBare = owner.bare().toString();
+    final recipients = <String>{ownerBare};
+    for (final it in rosterStore.get(ownerBare)) {
+      if (it.subscription == Subscription.from ||
+          it.subscription == Subscription.both) {
+        recipients.add(it.jid.bare().toString());
+      }
+    }
+    for (final recipBare in recipients) {
+      final list = _sessions[recipBare];
+      if (list == null || list.isEmpty) continue;
+      final msg = Element('message', {
+        'from': ownerBare,
+        'to': recipBare,
+        'type': 'headline',
+      });
+      msg
+          .c('event', {'xmlns': nsPubsubEvent})
+          .c('delete', {'node': node});
+      for (final s in list) {
+        unawaited(s.deliver(msg));
+      }
+    }
+  }
+
+  /// XEP-0163 §3: when a contact comes online, deliver them the last
+  /// item of every PEP node we own. Called from `_handleSelfPresence`
+  /// after broadcasting first-available presence to subscribers.
+  void _replayPepToSubscribers(JID owner) {
+    final ownerBare = owner.bare().toString();
+    final nodes = pepStore.nodes(ownerBare);
+    if (nodes.isEmpty) return;
+    final recipients = <String>{};
+    for (final it in rosterStore.get(ownerBare)) {
+      if (it.subscription == Subscription.from ||
+          it.subscription == Subscription.both) {
+        recipients.add(it.jid.bare().toString());
+      }
+    }
+    for (final node in nodes) {
+      final items = pepStore.items(ownerBare: ownerBare, node: node, max: 1);
+      if (items.isEmpty) continue;
+      final last = items.last;
+      for (final recipBare in recipients) {
+        final list = _sessions[recipBare];
+        if (list == null || list.isEmpty) continue;
+        final msg = Element('message', {
+          'from': ownerBare,
+          'to': recipBare,
+          'type': 'headline',
+        });
+        final event = msg.c('event', {'xmlns': nsPubsubEvent});
+        final outItems = event.c('items', {'node': node});
+        final ie = outItems.c('item', {'id': last.id});
+        ie.appendChild(_cloneElement(last.payload));
+        for (final s in list) {
+          unawaited(s.deliver(msg));
+        }
+      }
+    }
   }
 
   void _broadcastPepEvent(
@@ -2326,6 +2542,41 @@ class Server {
           final p = _clonePresence(last, fromJid: cJid, toJid: from);
           _deliverToJid(from, p);
         }
+      }
+      // XEP-0163 §3: push our last PEP item per node to every contact
+      // subscribed to our presence (sub=from/both) that is online.
+      _replayPepToSubscribers(from);
+      // XEP-0163 §3 (other direction): deliver the last PEP item of every
+      // node our contacts (sub=to/both) own, to us.
+      _replayContactsPepToMe(from);
+    }
+  }
+
+  /// Push last item per PEP node of each contact with sub=to/both to
+  /// [me], who has just become available.
+  void _replayContactsPepToMe(JID me) {
+    final meBare = me.bare().toString();
+    for (final it in rosterStore.get(meBare)) {
+      if (it.subscription != Subscription.to &&
+          it.subscription != Subscription.both) {
+        continue;
+      }
+      final contactBare = it.jid.bare().toString();
+      for (final node in pepStore.nodes(contactBare)) {
+        final items =
+            pepStore.items(ownerBare: contactBare, node: node, max: 1);
+        if (items.isEmpty) continue;
+        final last = items.last;
+        final msg = Element('message', {
+          'from': contactBare,
+          'to': meBare,
+          'type': 'headline',
+        });
+        final event = msg.c('event', {'xmlns': nsPubsubEvent});
+        final outItems = event.c('items', {'node': node});
+        final ie = outItems.c('item', {'id': last.id});
+        ie.appendChild(_cloneElement(last.payload));
+        _deliverToJid(me, msg);
       }
     }
   }
