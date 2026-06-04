@@ -901,14 +901,21 @@ class _Incoming {
         'xmlns:db="$_nsDb" from="$localDomain" to="$from" '
         'id="$_streamId" version="1.0">';
     _channel.add(utf8.encode(hdr));
+    // XEP-0220 §2.6: always advertise dialback support in the inbound
+    // stream features (both pre- and post-TLS), and offer STARTTLS as
+    // long as we still can. After TLS+restart the stream is encrypted
+    // so we drop <starttls/> from the offer but keep <dialback/> so
+    // the peer knows to proceed with <db:result/>.
+    final buf = StringBuffer('<stream:features xmlns:stream="$_nsStreams">');
     if (_canOfferStartTls) {
       final required = requireEncryption ? '<required/>' : '';
-      _channel.add(utf8.encode(
-        '<stream:features xmlns:stream="$_nsStreams">'
-        '<starttls xmlns="$_nsTls">$required</starttls>'
-        '</stream:features>',
-      ));
+      buf.write('<starttls xmlns="$_nsTls">$required</starttls>');
     }
+    if (!requireEncryption || _isEncrypted) {
+      buf.write('<dialback xmlns="urn:xmpp:features:dialback"/>');
+    }
+    buf.write('</stream:features>');
+    _channel.add(utf8.encode(buf.toString()));
   }
 
   void _onElement(Element el) {
