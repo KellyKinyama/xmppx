@@ -2405,7 +2405,10 @@ class Server {
     if (msg.name != 'message') return;
     final mtype = msg.attrs['type'];
     if (mtype != null && mtype != 'chat' && mtype != 'normal') return;
-    if (msg.getChildText('body') == null) return;
+    // Body-less stanzas are skipped by default (XEP-0280 §5 carbon-eligible
+    // heuristic), but an explicit XEP-0334 <store/> hint forces a carbon
+    // copy even for body-less payloads like XEP-0444 reactions.
+    if (msg.getChildText('body') == null && !_hasHint(msg, 'store')) return;
     // Already a carbon (avoid loops).
     if (msg.getChild('received', nsCarbons2) != null ||
         msg.getChild('sent', nsCarbons2) != null) {
@@ -2463,7 +2466,10 @@ class Server {
   }
 
   void _archiveMessage(Element msg, String fromBare, String toBare) {
-    if (msg.getChildText('body') == null) return; // skip empty receipts etc.
+    // Skip empty receipts/chat-state pings unless an explicit XEP-0334
+    // <store/> hint forces archiving (XEP-0444 reactions, XEP-0424
+    // retract, etc.).
+    if (msg.getChildText('body') == null && !_hasHint(msg, 'store')) return;
     String? sid;
     for (final c in msg.childElements) {
       if (c.name == 'stanza-id' &&
