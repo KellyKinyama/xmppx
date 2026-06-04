@@ -16,6 +16,8 @@ const String _nsDb = 'jabber:server:dialback';
 const String _nsStanzas = 'urn:ietf:params:xml:ns:xmpp-stanzas';
 const String _nsSasl = 'urn:ietf:params:xml:ns:xmpp-sasl';
 const String _nsTls = 'urn:ietf:params:xml:ns:xmpp-tls';
+const String _nsBidi = 'urn:xmpp:bidi';
+const String _nsBidiFeature = 'urn:xmpp:features:bidi';
 
 /// Extract CN from an OpenSSL-formatted X.509 subject string
 /// (e.g. `CN=a.example,O=Acme`). Returns null if absent.
@@ -234,6 +236,12 @@ class S2SManager {
   final Map<String, DateTime> _peerExpiry = {};
   final Map<String, _Outgoing> _outgoing = {};
   final Set<_Incoming> _incoming = {};
+  /// XEP-0288 bidi: inbound s2s connections (we are receiver, peer is
+  /// initiator) for which the peer sent `<bidi xmlns='urn:xmpp:bidi'/>`
+  /// after dialback authentication. We reuse them for outbound delivery
+  /// to that peer instead of opening a second TCP connection. Keyed by
+  /// the dialback-verified remote domain.
+  final Map<String, _Incoming> _bidiInbound = {};
   ServerSocket? _listener;
   SecureServerSocket? _secureListener;
 
@@ -419,6 +427,13 @@ class S2SManager {
   }
 
   void _sendVia(S2SPeer peer, String remote, Element stanza) {
+    // XEP-0288: if the remote initiated to us and sent <bidi/>, reuse
+    // that inbound connection rather than dialing out.
+    final bidi = _bidiInbound[remote];
+    if (bidi != null) {
+      bidi.writeStanza(stanza);
+      return;
+    }
     var out = _outgoing[remote];
     if (out == null) {
       out = _Outgoing(
@@ -427,6 +442,7 @@ class S2SManager {
         peer: peer,
         secret: secret,
         maxStanzaSize: maxStanzaSize,
+        onStanza: server.routeRemoteInbound,
       );
       final created = out;
       _outgoing[remote] = created;
@@ -521,8 +537,18 @@ class S2SManager {
       serverTlsContext: serverTlsContext,
       requireEncryption: requireEncryption,
     );
+    inc.onBidiAuthenticated = (remote, i) {
+      // Adopt as the outbound channel for this peer. If we already have
+      // an _Outgoing, prefer the bidi channel and let the redundant
+      // outbound expire on its own.
+      _bidiInbound[remote] = i;
+    };
     _incoming.add(inc);
-    inc.done.whenComplete(() => _incoming.remove(inc));
+    inc.done.whenComplete(() {
+      _incoming.remove(inc);
+      // Drop any bidi registration that pointed at this connection.
+      _bidiInbound.removeWhere((_, v) => identical(v, inc));
+    });
     inc.start();
   }
 
@@ -556,6 +582,7 @@ class _Outgoing {
     required this.peer,
     required this.secret,
     required this.maxStanzaSize,
+    this.onStanza,
   });
 
   final String localDomain;
@@ -563,6 +590,10 @@ class _Outgoing {
   final S2SPeer peer;
   final String secret;
   final int maxStanzaSize;
+  /// XEP-0288: peer-originated stanzas arriving on this outbound stream
+  /// once we negotiated bidi. Forgery-checked: dispatched only when
+  /// `from` matches [remoteDomain].
+  final void Function(Element stanza, JID from)? onStanza;
 
   Socket? _socket;
   StreamSubscription<Uint8List>? _sub;
@@ -570,6 +601,11 @@ class _Outgoing {
   String? _streamId;
   bool _authenticated = false;
   bool get authenticated => _authenticated;
+  /// XEP-0288 §2.1: peer advertised bidi in its stream features.
+  bool _bidiAvailable = false;
+  /// We sent `<bidi xmlns='urn:xmpp:bidi'/>` and the peer is treating
+  /// this stream as bidirectional.
+  bool _bidiActive = false;
   final List<Element> _queue = [];
   final Completer<void> _done = Completer<void>();
   Future<void> get done => _done.future;
@@ -705,6 +741,12 @@ class _Outgoing {
       final hasTls = el.children.any(
         (c) => c is Element && c.localName == 'starttls' && c.getNS() == _nsTls,
       );
+      // XEP-0288 §2.1: remember peer's bidi capability for after auth.
+      _bidiAvailable = el.children.any(
+        (c) => c is Element &&
+            c.localName == 'bidi' &&
+            c.getNS() == _nsBidiFeature,
+      );
       if (hasTls) {
         _socket?.add(utf8.encode('<starttls xmlns="$_nsTls"/>'));
         return;
@@ -731,6 +773,7 @@ class _Outgoing {
     if (el.getNS() == _nsSasl) {
       if (el.localName == 'success') {
         _authenticated = true;
+        _maybeSendBidi();
         for (final stanza in _queue) {
           _writeStanza(stanza);
         }
@@ -743,6 +786,7 @@ class _Outgoing {
     if (el.localName == 'result' && el.getNS() == _nsDb) {
       if (el.attrs['type'] == 'valid') {
         _authenticated = true;
+        _maybeSendBidi();
         for (final stanza in _queue) {
           _writeStanza(stanza);
         }
@@ -751,9 +795,39 @@ class _Outgoing {
         _markDone();
       }
     }
+    // XEP-0288 §2.2: once bidi is active, peer-originated stanzas
+    // (message / presence / iq) arriving on this outbound stream are
+    // routed to the local server. Forgery guard: `from` must be on the
+    // peer's domain.
+    if (_bidiActive && _authenticated) {
+      final cb = onStanza;
+      if (cb == null) return;
+      final name = el.localName;
+      if (name != 'message' && name != 'presence' && name != 'iq') return;
+      final fromAttr = el.attrs['from'];
+      if (fromAttr == null) return;
+      final JID fromJid;
+      try {
+        fromJid = parseJid(fromAttr);
+      } catch (_) {
+        return;
+      }
+      if (fromJid.domain != remoteDomain) return;
+      cb(el, fromJid);
+      return;
+    }
     // The peer may send its own `<db:verify>` over a separate inbound
     // connection (handled by `_Incoming`). Anything else on this
     // OS→RS connection before auth is ignored.
+  }
+
+  /// XEP-0288 §2.2: if the peer advertised bidi in features, signal
+  /// after authentication that we want this stream to be used in both
+  /// directions.
+  void _maybeSendBidi() {
+    if (!_bidiAvailable || _bidiActive) return;
+    _socket?.add(utf8.encode('<bidi xmlns="$_nsBidi"/>'));
+    _bidiActive = true;
   }
 
   Future<void> _upgradeTls() async {
@@ -846,6 +920,27 @@ class _Incoming {
   int _pendingBytes = 0;
   bool _policyViolated = false;
   bool _tlsNegotiated = false;
+  /// XEP-0288: peer sent `<bidi xmlns='urn:xmpp:bidi'/>` on this
+  /// inbound stream. Activated regardless of authentication state; the
+  /// S2SManager only adopts us as an outbound channel for the peer once
+  /// dialback / SASL-EXTERNAL completes (see [bidiAccepted] check in
+  /// [_handleResult] / [_handleSaslAuth]).
+  bool _bidiAccepted = false;
+  /// Set by S2SManager._spawnIncoming so the inbound connection can
+  /// register itself in `_bidiInbound` once both bidi-accepted AND
+  /// dialback-verified are true. Optional — when null, bidi acceptance
+  /// is a no-op (still spec-conformant: we may choose not to honour
+  /// bidi requests).
+  void Function(String remoteDomain, _Incoming inc)? onBidiAuthenticated;
+
+  bool get authenticated => _authenticatedAs != null;
+  String? get authenticatedAs => _authenticatedAs;
+
+  /// Write a stanza out on this inbound connection. Used by
+  /// S2SManager._sendVia when XEP-0288 bidi is active for this peer.
+  void writeStanza(Element stanza) {
+    _channel.add(utf8.encode(stanza.toString()));
+  }
 
   bool get _isEncrypted => _channel.isEncrypted;
   bool get _canOfferStartTls =>
@@ -913,6 +1008,10 @@ class _Incoming {
     }
     if (!requireEncryption || _isEncrypted) {
       buf.write('<dialback xmlns="urn:xmpp:features:dialback"/>');
+      // XEP-0288 §2.1: advertise bidi capability. We accept it
+      // unconditionally (no toggle yet) once the channel is acceptable
+      // for authentication.
+      buf.write('<bidi xmlns="$_nsBidiFeature"/>');
     }
     buf.write('</stream:features>');
     _channel.add(utf8.encode(buf.toString()));
@@ -942,6 +1041,15 @@ class _Incoming {
     }
     if (el.getNS() == _nsSasl && el.localName == 'auth') {
       _handleSaslAuth(el);
+      return;
+    }
+    // XEP-0288 §2.2: peer signals that this connection should be used
+    // bidirectionally. Spec says SHOULD be sent immediately after the
+    // initial features but we accept it any time before authentication
+    // or while authenticated.
+    if (el.localName == 'bidi' && el.getNS() == _nsBidi) {
+      _bidiAccepted = true;
+      _maybeRegisterBidi();
       return;
     }
     if (el.getNS() == _nsDb) {
@@ -1005,6 +1113,7 @@ class _Incoming {
     }
     _authenticatedAs = claimed;
     _channel.add(utf8.encode('<success xmlns="$_nsSasl"/>'));
+    _maybeRegisterBidi();
   }
 
   /// Inbound `<db:verify from=peer to=us id=PEER_STREAM_ID>KEY</db:verify>`.
@@ -1077,6 +1186,7 @@ class _Incoming {
         _channel.add(utf8.encode(
           '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="valid"/>',
         ));
+        _maybeRegisterBidi();
       } else {
         _channel.add(utf8.encode(
           '<db:result xmlns:db="$_nsDb" from="$to" to="$from" type="invalid"/>',
@@ -1130,6 +1240,17 @@ class _Incoming {
 
   void _markDone() {
     if (!_done.isCompleted) _done.complete();
+  }
+
+  /// XEP-0288 registration is a two-condition AND: peer sent `<bidi/>`
+  /// AND we authenticated their domain. Whichever event happens second
+  /// invokes this helper to actually adopt the connection as an
+  /// outbound channel.
+  void _maybeRegisterBidi() {
+    final cb = onBidiAuthenticated;
+    final authed = _authenticatedAs;
+    if (cb == null || !_bidiAccepted || authed == null) return;
+    cb(authed, this);
   }
 }
 
