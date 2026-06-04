@@ -14,6 +14,7 @@ import 'package:xmppx_xml/xmppx_xml.dart';
 ///
 /// Routes:
 ///   GET    /api/health                              → {ok:true}
+///   GET    /metrics                                 → Prometheus text
 ///   GET    /api/info                                → server snapshot
 ///   GET    /api/users                               → {users:[…]}
 ///   POST   /api/users   {user,password}             → 201 / 409
@@ -30,6 +31,7 @@ import 'package:xmppx_xml/xmppx_xml.dart';
 ///   GET    /api/rooms                               → {rooms:[…]}
 ///   POST   /api/messages {from,to,body}             → 202
 ///   POST   /api/broadcast {body,type?}              → {delivered:N}
+///   GET    /api/metrics                             → counters as JSON
 class AdminHttpServer {
   AdminHttpServer({required this.server, required this.token});
 
@@ -62,6 +64,9 @@ class AdminHttpServer {
       if (path == '/api/health' && req.method == 'GET') {
         return _json(req, 200, {'ok': true});
       }
+      if (path == '/metrics' && req.method == 'GET') {
+        return _prometheus(req);
+      }
       if (!_authorized(req)) {
         req.response.headers.set(
           'WWW-Authenticate',
@@ -84,6 +89,8 @@ class AdminHttpServer {
           return _sendMessage(req);
         case 'POST /api/broadcast':
           return _broadcast(req);
+        case 'GET /api/metrics':
+          return _metricsJson(req);
       }
       if (path.startsWith('/api/users/')) {
         final rest = path.substring('/api/users/'.length);
@@ -394,6 +401,46 @@ class AdminHttpServer {
       delivered++;
     }
     _json(req, 200, {'delivered': delivered});
+  }
+
+  Map<String, num> _metricSnapshot() {
+    final uptime = DateTime.now().difference(server.startedAt).inSeconds;
+    return {
+      'xmppx_uptime_seconds': uptime,
+      'xmppx_sessions': server.sessions.length,
+      'xmppx_users': server.userStore.listUsers().length,
+      'xmppx_rooms': server.mucService?.roomJids.length ?? 0,
+      'xmppx_drops_total': server.metrics.dropTotal,
+      'xmppx_rate_limit_total': server.metrics.rateLimitTotal,
+      'xmppx_log_total': server.metrics.logTotal,
+    };
+  }
+
+  Future<void> _prometheus(HttpRequest req) async {
+    final snap = _metricSnapshot();
+    final buf = StringBuffer();
+    const types = {
+      'xmppx_uptime_seconds': 'gauge',
+      'xmppx_sessions': 'gauge',
+      'xmppx_users': 'gauge',
+      'xmppx_rooms': 'gauge',
+      'xmppx_drops_total': 'counter',
+      'xmppx_rate_limit_total': 'counter',
+      'xmppx_log_total': 'counter',
+    };
+    for (final entry in snap.entries) {
+      buf.writeln('# TYPE ${entry.key} ${types[entry.key]}');
+      buf.writeln('${entry.key} ${entry.value}');
+    }
+    req.response.statusCode = 200;
+    req.response.headers.contentType =
+        ContentType('text', 'plain', charset: 'utf-8');
+    req.response.write(buf.toString());
+    await req.response.close();
+  }
+
+  void _metricsJson(HttpRequest req) {
+    _json(req, 200, _metricSnapshot());
   }
 
   Future<Map<String, Object?>?> _readJson(HttpRequest req) async {

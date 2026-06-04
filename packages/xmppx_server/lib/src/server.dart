@@ -15,6 +15,7 @@ import 'namespaces.dart';
 import 'block_store.dart';
 import 'entity_caps.dart';
 import 'message_archive.dart';
+import 'metrics.dart';
 import 'muc_service.dart';
 import 'offline_store.dart';
 import 'pending_subscriptions_store.dart';
@@ -214,6 +215,9 @@ class Server {
     for (final c in _builtinAdminCommands()) {
       _adHocCommands.putIfAbsent(c.node, () => c);
     }
+    events.on('drop', (_, [__]) => metrics.recordDrop());
+    events.on('rate-limit', (_, [__]) => metrics.recordRateLimit());
+    events.on('log', (_, [__]) => metrics.recordLog());
   }
 
   final String domain;
@@ -394,6 +398,10 @@ class Server {
   final Map<String, List<String>> _sosFields = <String, List<String>>{};
   final DateTime _startedAt;
   final Emitter events = Emitter();
+
+  /// Process-lifetime counters exposed via the admin /metrics endpoint.
+  /// Populated through self-subscription on [events] in the ctor body.
+  final ServerMetrics metrics = ServerMetrics();
 
   /// `bare-JID-string → list of bound full-JID sessions`.
   final Map<String, List<ServerStream>> _sessions = {};
