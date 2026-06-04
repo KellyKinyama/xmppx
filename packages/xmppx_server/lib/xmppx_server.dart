@@ -21,5 +21,6 @@ export 'src/pending_subscriptions_store.dart';
 export 'src/sqlite_stores.dart';
 export 'src/xmpp_component.dart';
 export 'src/remote_router.dart';
+export 'src/cluster_router.dart';
 export 'src/shared_roster_store.dart';
 export 'src/socks5_proxy.dart';

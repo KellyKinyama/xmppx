@@ -2,11 +2,7 @@
 
 /// Single record in the security/audit event log.
 class AuditEvent {
-  AuditEvent({
-    required this.timestamp,
-    required this.type,
-    this.data,
-  });
+  AuditEvent({required this.timestamp, required this.type, this.data});
 
   /// Event time (UTC).
   final DateTime timestamp;
@@ -23,10 +19,10 @@ class AuditEvent {
   final String? data;
 
   Map<String, Object?> toJson() => {
-        'timestamp': timestamp.toUtc().toIso8601String(),
-        'type': type,
-        if (data != null) 'data': data,
-      };
+    'timestamp': timestamp.toUtc().toIso8601String(),
+    'type': type,
+    if (data != null) 'data': data,
+  };
 }
 
 /// Pluggable sink for the audit pipeline. Implementations decide

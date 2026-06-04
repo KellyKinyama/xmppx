@@ -237,11 +237,13 @@ class Server {
         'restart',
       ]) {
         events.on(type, (Object? payload, [Object? _]) {
-          sink.record(AuditEvent(
-            timestamp: DateTime.now().toUtc(),
-            type: type,
-            data: payload?.toString(),
-          ));
+          sink.record(
+            AuditEvent(
+              timestamp: DateTime.now().toUtc(),
+              type: type,
+              data: payload?.toString(),
+            ),
+          );
         });
       }
     }
