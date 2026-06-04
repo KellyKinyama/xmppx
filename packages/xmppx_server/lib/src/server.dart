@@ -469,6 +469,7 @@ class Server {
   List<String> get discoFeatures => [
     nsDiscoInfo,
     nsDiscoItems,
+    nsCaps,
     nsPing,
     nsRoster,
     nsVCard,
@@ -1114,6 +1115,24 @@ class Server {
         final di = stanza.getChild('query', nsDiscoInfo);
         if (di != null && (di.attrs['node']?.isNotEmpty ?? false)) {
           _replyPepDiscoInfo(from, stanza, toJid, di.attrs['node']!);
+          return;
+        }
+        if (di != null) {
+          // XEP-0030 §4.1.4: server is authoritative for the bare JID and
+          // MUST answer. Identity follows the XMPP registrar value for a
+          // registered local account; features are empty (per-resource
+          // features are answered by the resource itself via the full JID).
+          final reply = Element('iq', {
+            'type': 'result',
+            'to': from.toString(),
+            'from': toJid.toString(),
+            'id': stanza.attrs['id'] ?? '',
+          });
+          reply.c('query', {'xmlns': nsDiscoInfo}).c('identity', {
+            'category': 'account',
+            'type': 'registered',
+          });
+          _deliverToJid(from, reply);
           return;
         }
         final dit = stanza.getChild('query', nsDiscoItems);
