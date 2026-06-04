@@ -16,6 +16,7 @@ import 'block_store.dart';
 import 'entity_caps.dart';
 import 'message_archive.dart';
 import 'metrics.dart';
+import 'audit.dart';
 import 'muc_service.dart';
 import 'offline_store.dart';
 import 'pending_subscriptions_store.dart';
@@ -176,6 +177,7 @@ class Server {
     this.smAckTimeout = const Duration(seconds: 30),
     this.redirectPolicy,
     this.clusterRouter,
+    this.auditSink,
   }) : rosterStore = rosterStore ?? RosterStore.inMemory(),
        offlineStore = offlineStore ?? OfflineStore.inMemory(),
        vcardStore = vcardStore ?? VCardStore.inMemory(),
@@ -218,6 +220,31 @@ class Server {
     events.on('drop', (_, [__]) => metrics.recordDrop());
     events.on('rate-limit', (_, [__]) => metrics.recordRateLimit());
     events.on('log', (_, [__]) => metrics.recordLog());
+    final sink = auditSink;
+    if (sink != null) {
+      for (final type in const [
+        'session-bound',
+        'session-unbound',
+        'drop',
+        'log',
+        'rate-limit',
+        'accept-rate-limit',
+        'auth-throttle',
+        'subscribe-throttle',
+        'amp-drop',
+        'sasl2-user-agent',
+        'shutdown',
+        'restart',
+      ]) {
+        events.on(type, (Object? payload, [Object? _]) {
+          sink.record(AuditEvent(
+            timestamp: DateTime.now().toUtc(),
+            type: type,
+            data: payload?.toString(),
+          ));
+        });
+      }
+    }
   }
 
   final String domain;
@@ -249,6 +276,12 @@ class Server {
   /// Cluster transports also subscribe to `session-bound` /
   /// `session-unbound` events on [events] to gossip presence.
   RemoteRouter? clusterRouter;
+
+  /// Optional persistent sink for security/audit events. When set, the
+  /// server forwards every named bus event to it (session lifecycle,
+  /// drops, throttles, logs, lifecycle). See [AuditSink.inMemory] for a
+  /// bounded ring buffer suitable for `GET /api/audit`.
+  final AuditSink? auditSink;
   final SecurityContext? tlsContext;
   final bool tlsRequired;
   final bool inBandRegistration;

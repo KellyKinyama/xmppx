@@ -13,6 +13,7 @@ export 'src/muc_service.dart';
 export 'src/private_xml_store.dart';
 export 'src/message_archive.dart';
 export 'src/metrics.dart';
+export 'src/audit.dart';
 export 'src/block_store.dart';
 export 'src/entity_caps.dart';
 export 'src/pep_store.dart';

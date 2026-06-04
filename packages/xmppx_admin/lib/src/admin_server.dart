@@ -32,6 +32,7 @@ import 'package:xmppx_xml/xmppx_xml.dart';
 ///   POST   /api/messages {from,to,body}             → 202
 ///   POST   /api/broadcast {body,type?}              → {delivered:N}
 ///   GET    /api/metrics                             → counters as JSON
+///   GET    /api/audit?type=&limit=                  → recent audit events
 class AdminHttpServer {
   AdminHttpServer({required this.server, required this.token});
 
@@ -91,6 +92,8 @@ class AdminHttpServer {
           return _broadcast(req);
         case 'GET /api/metrics':
           return _metricsJson(req);
+        case 'GET /api/audit':
+          return _audit(req);
       }
       if (path.startsWith('/api/users/')) {
         final rest = path.substring('/api/users/'.length);
@@ -441,6 +444,22 @@ class AdminHttpServer {
 
   void _metricsJson(HttpRequest req) {
     _json(req, 200, _metricSnapshot());
+  }
+
+  void _audit(HttpRequest req) {
+    final sink = server.auditSink;
+    if (sink == null) {
+      _json(req, 503, {'error': 'audit_disabled'});
+      return;
+    }
+    final type = req.uri.queryParameters['type'];
+    final limitRaw = req.uri.queryParameters['limit'];
+    final limit = limitRaw == null ? 100 : int.tryParse(limitRaw) ?? 100;
+    final events = sink.recent(type: type, limit: limit);
+    _json(req, 200, {
+      'count': events.length,
+      'events': [for (final e in events) e.toJson()],
+    });
   }
 
   Future<Map<String, Object?>?> _readJson(HttpRequest req) async {
