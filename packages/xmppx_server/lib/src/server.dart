@@ -417,6 +417,8 @@ class Server {
     '$nsUserTune+notify',
     nsUserLocation,
     '$nsUserLocation+notify',
+    nsNotificationSettings,
+    '$nsNotificationSettings+notify',
     if (inBandRegistration) nsRegister,
   ];
 
@@ -1723,6 +1725,7 @@ class Server {
         nsUserActivity: 'activity',
         nsUserTune: 'tune',
         nsUserLocation: 'geoloc',
+        nsNotificationSettings: 'settings',
       };
       final expectedName = _pepPayloadNames[node];
       if (expectedName != null) {
