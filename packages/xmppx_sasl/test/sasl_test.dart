@@ -213,4 +213,52 @@ void main() {
       expect(errs.first, isA<SaslError>());
     });
   });
+
+  // Ported from @xmpp/sasl/test/SASLError.test.js — fromElement must match
+  // defined conditions regardless of failure namespace (legacy SASL +
+  // SASL2), preserve <text>, and keep any optional-application-specific
+  // element by reference.
+  group('SaslError.fromElement', () {
+    test('legacy SASL namespace', () {
+      final el = Element('failure', {'xmlns': nsSasl})
+        ..c('aborted', {'xmlns': nsSasl});
+      final err = SaslError.fromElement(el);
+      expect(err.condition, 'aborted');
+      expect(err.text, isNull);
+      expect(err.application, isNull);
+    });
+
+    test('SASL2 namespace', () {
+      final el = Element('failure', {'xmlns': 'urn:xmpp:sasl:2'})
+        ..c('aborted', {'xmlns': nsSasl});
+      final err = SaslError.fromElement(el);
+      expect(err.condition, 'aborted');
+    });
+
+    test('preserves <text> and application-specific element identity', () {
+      final app = Element('escape-your-data', {
+        'xmlns': 'http://example.org/ns',
+      });
+      final el = Element('failure', {'xmlns': nsSasl})
+        ..c('not-authorized', {'xmlns': nsSasl})
+        ..c('text', {'xmlns': nsSasl, 'xml:lang': 'en'}).t('go away')
+        ..appendChild(app);
+      final err = SaslError.fromElement(el);
+      expect(err.condition, 'not-authorized');
+      expect(err.text, 'go away');
+      expect(identical(err.application, app), isTrue);
+    });
+
+    test('unknown condition falls back to sasl-failure', () {
+      final el = Element('failure', {'xmlns': nsSasl})
+        ..c('made-up-thing', {'xmlns': nsSasl});
+      final err = SaslError.fromElement(el);
+      expect(err.message, 'sasl-failure');
+      expect(err.condition, isNull);
+      // The unknown child is captured as application data (per ltx/xmpp.js
+      // semantics — anything that isn't a known condition or <text> is
+      // application-specific).
+      expect(err.application?.name, 'made-up-thing');
+    });
+  });
 }

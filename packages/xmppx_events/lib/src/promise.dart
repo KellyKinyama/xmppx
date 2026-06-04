@@ -24,14 +24,21 @@ Future<Object?> waitForEvent(
     completer.completeError(a ?? StateError('Unknown error'));
   }
 
-  target.once(event, onEvent);
-  if (rejectEvent != null) target.once(rejectEvent, onError);
+  target.on(event, onEvent);
+  if (rejectEvent != null) target.on(rejectEvent, onError);
 
   final f = completer.future.whenComplete(() {
     target.off(event, onEvent);
     if (rejectEvent != null) target.off(rejectEvent, onError);
   });
 
-  if (timeout != null) return withTimeout(f, timeout);
+  if (timeout != null) {
+    // Drive the timeout through the completer so the whenComplete
+    // cleanup ALWAYS runs — withTimeout on a fresh outer future would
+    // leave the inner listeners dangling forever.
+    Timer(timeout, () {
+      if (!completer.isCompleted) completer.completeError(TimeoutErr());
+    });
+  }
   return f;
 }

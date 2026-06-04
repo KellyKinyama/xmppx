@@ -141,22 +141,18 @@ class UserSearchComponent implements XmppComponent {
         .c('value')
         .t(_kFormType);
     for (final f in UserSearchField.defaults) {
-      form.c('field', {
-        'type': 'text-single',
-        'var': f,
-        'label': _labelFor(f),
-      });
+      form.c('field', {'type': 'text-single', 'var': f, 'label': _labelFor(f)});
     }
     return q;
   }
 
   String _labelFor(String field) => switch (field) {
-        UserSearchField.first => 'First name',
-        UserSearchField.last => 'Last name',
-        UserSearchField.nick => 'Nickname',
-        UserSearchField.email => 'Email',
-        _ => field,
-      };
+    UserSearchField.first => 'First name',
+    UserSearchField.last => 'Last name',
+    UserSearchField.nick => 'Nickname',
+    UserSearchField.email => 'Email',
+    _ => field,
+  };
 
   // ------------------------------------------------------------------
   // Legacy query

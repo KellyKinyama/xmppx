@@ -68,6 +68,48 @@ void main() {
         throwsA(isA<TimeoutErr>()),
       );
     });
+
+    // Ported from @xmpp/events/test/promise.test.js — `promise(emitter,
+    // event, errorEvent)` must register a listener for both events and
+    // tear BOTH down whether it resolves or rejects.
+    test('registers listeners for both event and rejectEvent', () async {
+      final e = Emitter();
+      expect(e.listenerCount('connect'), 0);
+      expect(e.listenerCount('error'), 0);
+      final p = waitForEvent(e, 'connect', rejectEvent: 'error');
+      expect(e.listenerCount('connect'), 1);
+      expect(e.listenerCount('error'), 1);
+      Future.microtask(() => e.emit('connect', 'payload'));
+      expect(await p, 'payload');
+      expect(e.listenerCount('connect'), 0);
+      expect(e.listenerCount('error'), 0);
+    });
+
+    test('removes BOTH listeners after a rejection too', () async {
+      final e = Emitter();
+      final p = waitForEvent(e, 'connect', rejectEvent: 'error');
+      expect(e.listenerCount('connect'), 1);
+      expect(e.listenerCount('error'), 1);
+      Future.microtask(() => e.emit('error', Exception('boom')));
+      await expectLater(p, throwsException);
+      expect(e.listenerCount('connect'), 0);
+      expect(e.listenerCount('error'), 0);
+    });
+
+    test('removes BOTH listeners after a timeout', () async {
+      final e = Emitter();
+      final p = waitForEvent(
+        e,
+        'never',
+        rejectEvent: 'error',
+        timeout: const Duration(milliseconds: 20),
+      );
+      expect(e.listenerCount('never'), 1);
+      expect(e.listenerCount('error'), 1);
+      await expectLater(p, throwsA(isA<TimeoutErr>()));
+      expect(e.listenerCount('never'), 0);
+      expect(e.listenerCount('error'), 0);
+    });
   });
 
   group('procedure', () {

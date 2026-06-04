@@ -24,6 +24,27 @@ void main() {
     expect(err.application?.name, 'app-specific');
   });
 
+  // Ported from @xmpp/error/test.js — text content with surrounding
+  // whitespace (e.g. newlines inserted by pretty-printers) must be
+  // preserved verbatim, and the application element identity (not just
+  // its name) must survive.
+  test('fromElement preserves text whitespace and application identity', () {
+    final app = Element('escape-your-data', {'xmlns': 'http://example.org/ns'});
+    final el = Element('stream:error')
+      ..c('some-condition', {
+        'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams',
+      })
+      ..c('text', {
+        'xmlns': 'urn:ietf:params:xml:ns:xmpp-streams',
+        'xml:lang': 'langcode',
+      }).t('\n        foo\n      ')
+      ..appendChild(app);
+    final err = XmppError.fromElement(el);
+    expect(err.condition, 'some-condition');
+    expect(err.text, '\n        foo\n      ');
+    expect(identical(err.application, app), isTrue);
+  });
+
   test('empty error defaults to undefined-condition', () {
     final err = XmppError.fromElement(Element('error'));
     expect(err.condition, 'undefined-condition');

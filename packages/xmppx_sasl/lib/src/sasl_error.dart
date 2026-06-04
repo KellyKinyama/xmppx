@@ -21,24 +21,36 @@ const Set<String> saslConditions = {
 /// Error raised when SASL negotiation fails — either structurally (no
 /// compatible mechanism) or because the server returned `<failure>`.
 class SaslError implements Exception {
-  SaslError(this.message, {this.condition, this.text, this.element});
+  SaslError(
+    this.message, {
+    this.condition,
+    this.text,
+    this.application,
+    this.element,
+  });
 
-  /// Parse a `<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>...`.
+  /// Parse a `<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>...` (or the
+  /// SASL2 namespace `urn:xmpp:sasl:2` — defined conditions are matched by
+  /// local name as in @xmpp/sasl/lib/SASLError.js).
   factory SaslError.fromElement(Element el) {
     String? cond;
     String? text;
+    Element? app;
     for (final c in el.children) {
       if (c is! Element) continue;
       if (c.name == 'text') {
         text = c.text;
       } else if (saslConditions.contains(c.name)) {
         cond = c.name;
+      } else {
+        app ??= c;
       }
     }
     return SaslError(
       cond ?? 'sasl-failure',
       condition: cond,
       text: text,
+      application: app,
       element: el,
     );
   }
@@ -46,6 +58,7 @@ class SaslError implements Exception {
   final String message;
   final String? condition;
   final String? text;
+  final Element? application;
   final Element? element;
 
   @override
