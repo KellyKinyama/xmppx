@@ -13,14 +13,23 @@ import 'package:xmppx_xml/xmppx_xml.dart';
 /// a TLS-terminating reverse proxy.
 ///
 /// Routes:
-///   GET    /api/health                 → {ok:true}
-///   GET    /api/info                   → server snapshot
-///   GET    /api/users                  → {users:[{user}]}
-///   POST   /api/users   {user,password}→ 201 / 409
-///   DELETE /api/users/{user}           → 204 / 404
-///   GET    /api/sessions               → {sessions:[…]}
-///   GET    /api/rooms                  → {rooms:[…]} (only if mucService set)
-///   POST   /api/messages {from,to,body}→ 202 (server-injected chat message)
+///   GET    /api/health                              → {ok:true}
+///   GET    /api/info                                → server snapshot
+///   GET    /api/users                               → {users:[…]}
+///   POST   /api/users   {user,password}             → 201 / 409
+///   PUT    /api/users/{user} {password}             → 200 / 404
+///   DELETE /api/users/{user}                        → 204 / 404
+///   POST   /api/users/{user}/disable                → 200 / 404
+///   POST   /api/users/{user}/enable                 → 200 / 404
+///   GET    /api/users/{user}/roster                 → {items:[…]}
+///   PUT    /api/users/{user}/roster/{jid} {name?,
+///            subscription?, groups?}                → 200
+///   DELETE /api/users/{user}/roster/{jid}           → 204 / 404
+///   GET    /api/sessions                            → {sessions:[…]}
+///   DELETE /api/sessions/{bareJid}?reason=…         → {closed:N}
+///   GET    /api/rooms                               → {rooms:[…]}
+///   POST   /api/messages {from,to,body}             → 202
+///   POST   /api/broadcast {body,type?}              → {delivered:N}
 class AdminHttpServer {
   AdminHttpServer({required this.server, required this.token});
 
@@ -54,8 +63,10 @@ class AdminHttpServer {
         return _json(req, 200, {'ok': true});
       }
       if (!_authorized(req)) {
-        req.response.headers
-            .set('WWW-Authenticate', 'Bearer realm="xmppx_admin"');
+        req.response.headers.set(
+          'WWW-Authenticate',
+          'Bearer realm="xmppx_admin"',
+        );
         return _json(req, 401, {'error': 'unauthorized'});
       }
       switch ('${req.method} $path') {
@@ -71,9 +82,50 @@ class AdminHttpServer {
           return _listRooms(req);
         case 'POST /api/messages':
           return _sendMessage(req);
+        case 'POST /api/broadcast':
+          return _broadcast(req);
       }
-      if (req.method == 'DELETE' && path.startsWith('/api/users/')) {
-        return _deleteUser(req, Uri.decodeComponent(path.substring(11)));
+      if (path.startsWith('/api/users/')) {
+        final rest = path.substring('/api/users/'.length);
+        // Roster sub-resource: /api/users/{user}/roster[/{jid}]
+        final rosterIdx = rest.indexOf('/roster');
+        if (rosterIdx > 0) {
+          final user = Uri.decodeComponent(rest.substring(0, rosterIdx));
+          final tail = rest.substring(rosterIdx + '/roster'.length);
+          if (tail.isEmpty || tail == '/') {
+            if (req.method == 'GET') return _getRoster(req, user);
+          } else if (tail.startsWith('/')) {
+            final contact = Uri.decodeComponent(tail.substring(1));
+            if (req.method == 'PUT') {
+              return _putRosterItem(req, user, contact);
+            }
+            if (req.method == 'DELETE') {
+              return _deleteRosterItem(req, user, contact);
+            }
+          }
+          return _json(req, 405, {'error': 'method_not_allowed'});
+        }
+        if (rest.endsWith('/disable') && req.method == 'POST') {
+          final user = Uri.decodeComponent(
+            rest.substring(0, rest.length - '/disable'.length),
+          );
+          return _setDisabled(req, user, true);
+        }
+        if (rest.endsWith('/enable') && req.method == 'POST') {
+          final user = Uri.decodeComponent(
+            rest.substring(0, rest.length - '/enable'.length),
+          );
+          return _setDisabled(req, user, false);
+        }
+        final user = Uri.decodeComponent(rest);
+        if (req.method == 'DELETE') return _deleteUser(req, user);
+        if (req.method == 'PUT') return _putUser(req, user);
+      }
+      if (path.startsWith('/api/sessions/') && req.method == 'DELETE') {
+        final jid = Uri.decodeComponent(
+          path.substring('/api/sessions/'.length),
+        );
+        return _kickSessions(req, jid);
       }
       return _json(req, 404, {'error': 'not_found'});
     } catch (e) {
@@ -190,6 +242,158 @@ class AdminHttpServer {
     server.inject(msg, fromJid);
     req.response.statusCode = 202;
     await req.response.close();
+  }
+
+  Future<void> _putUser(HttpRequest req, String user) async {
+    if (!server.userStore.exists(user)) {
+      return _json(req, 404, {'error': 'not_found'});
+    }
+    final body = await _readJson(req);
+    if (body == null) return _json(req, 400, {'error': 'bad_json'});
+    final password = body['password'];
+    if (password is! String || password.isEmpty) {
+      return _json(req, 400, {'error': 'missing_fields'});
+    }
+    final ok = server.userStore.setPassword(user, password);
+    if (!ok) return _json(req, 404, {'error': 'not_found'});
+    _json(req, 200, {'user': user, 'jid': '$user@${server.domain}'});
+  }
+
+  void _setDisabled(HttpRequest req, String user, bool disable) {
+    if (!server.userStore.exists(user)) {
+      _json(req, 404, {'error': 'not_found'});
+      return;
+    }
+    final ok = disable
+        ? server.userStore.disableUser(user)
+        : server.userStore.reenableUser(user);
+    if (!ok) {
+      _json(req, 404, {'error': 'not_found'});
+      return;
+    }
+    var closed = 0;
+    if (disable) {
+      closed = server.kickSessions(
+        parseJid('$user@${server.domain}'),
+        condition: 'not-authorized',
+      );
+    }
+    _json(req, 200, {
+      'user': user,
+      'disabled': disable,
+      if (disable) 'closedSessions': closed,
+    });
+  }
+
+  void _getRoster(HttpRequest req, String user) {
+    final ownerBare = '$user@${server.domain}';
+    if (!server.userStore.exists(user)) {
+      _json(req, 404, {'error': 'not_found'});
+      return;
+    }
+    final items = server.rosterStore.get(ownerBare);
+    _json(req, 200, {
+      'version': server.rosterStore.version(ownerBare),
+      'items': [
+        for (final it in items)
+          {
+            'jid': it.jid.toString(),
+            if (it.name != null) 'name': it.name,
+            'subscription': it.subscription.wire,
+            if (it.askSubscribe) 'ask': 'subscribe',
+            if (it.groups.isNotEmpty) 'groups': it.groups,
+          },
+      ],
+    });
+  }
+
+  Future<void> _putRosterItem(
+    HttpRequest req,
+    String user,
+    String contact,
+  ) async {
+    if (!server.userStore.exists(user)) {
+      return _json(req, 404, {'error': 'not_found'});
+    }
+    final body = await _readJson(req);
+    if (body == null) return _json(req, 400, {'error': 'bad_json'});
+    final ownerBare = '$user@${server.domain}';
+    final contactJid = parseJid(contact).bare();
+    final name = body['name'];
+    final subscriptionRaw = body['subscription'];
+    final groupsRaw = body['groups'];
+    final sub = subscriptionRaw is String
+        ? SubscriptionWire.parse(subscriptionRaw)
+        : Subscription.none;
+    final groups = groupsRaw is List
+        ? groupsRaw.whereType<String>().toList()
+        : const <String>[];
+    server.rosterStore.put(
+      ownerBare,
+      RosterItem(
+        jid: contactJid,
+        name: name is String ? name : null,
+        subscription: sub,
+        groups: groups,
+      ),
+    );
+    _json(req, 200, {'jid': contactJid.toString(), 'subscription': sub.wire});
+  }
+
+  void _deleteRosterItem(HttpRequest req, String user, String contact) {
+    if (!server.userStore.exists(user)) {
+      _json(req, 404, {'error': 'not_found'});
+      return;
+    }
+    final ownerBare = '$user@${server.domain}';
+    final contactBare = parseJid(contact).bare().toString();
+    final ok = server.rosterStore.remove(ownerBare, contactBare);
+    if (!ok) {
+      _json(req, 404, {'error': 'not_found'});
+      return;
+    }
+    req.response.statusCode = 204;
+    req.response.close();
+  }
+
+  void _kickSessions(HttpRequest req, String jid) {
+    JID bare;
+    try {
+      bare = parseJid(jid).bare();
+    } catch (_) {
+      _json(req, 400, {'error': 'bad_jid'});
+      return;
+    }
+    final reason = req.uri.queryParameters['reason'] ?? 'policy-violation';
+    final closed = server.kickSessions(bare, condition: reason);
+    _json(req, 200, {'jid': bare.toString(), 'closed': closed});
+  }
+
+  Future<void> _broadcast(HttpRequest req) async {
+    final body = await _readJson(req);
+    if (body == null) return _json(req, 400, {'error': 'bad_json'});
+    final text = body['body'];
+    if (text is! String || text.isEmpty) {
+      return _json(req, 400, {'error': 'missing_fields'});
+    }
+    final type = (body['type'] as String?) ?? 'headline';
+    var delivered = 0;
+    final seen = <String>{};
+    for (final s in server.sessions) {
+      final j = s.boundJid;
+      if (j == null) continue;
+      final bare = j.bare().toString();
+      if (!seen.add(bare)) continue;
+      final msg = Element('message', {
+        'type': type,
+        'from': server.domain,
+        'to': bare,
+      });
+      msg.c('body').t(text);
+      server.inject(msg, parseJid(server.domain));
+      delivered++;
+    }
+    _json(req, 200, {'delivered': delivered});
   }
 
   Future<Map<String, Object?>?> _readJson(HttpRequest req) async {

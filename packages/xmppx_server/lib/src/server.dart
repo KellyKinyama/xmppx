@@ -70,7 +70,9 @@ class AdHocCommand {
     Element command,
     String? action,
     String? sessionId,
-  )? executeStaged;
+  )?
+  executeStaged;
+
   /// When true, only requesters whose bare JID is in [Server.admins]
   /// may execute this command; others get
   /// `<error type='auth'><forbidden/></error>` (XEP-0133 §3).
@@ -180,8 +182,8 @@ class Server {
        pepStore = pepStore ?? PepStore.inMemory(),
        archive = archive ?? MessageArchive.inMemory(),
        blockStore = blockStore ?? BlockStore.inMemory(),
-       pendingSubscriptionsStore = pendingSubscriptionsStore ??
-           PendingSubscriptionsStore.inMemory(),
+       pendingSubscriptionsStore =
+           pendingSubscriptionsStore ?? PendingSubscriptionsStore.inMemory(),
        mucService = mucService,
        socks5Proxy = socks5Proxy,
        _components = {
@@ -247,17 +249,20 @@ class Server {
   final bool tlsRequired;
   final bool inBandRegistration;
   final bool allowAnonymous;
+
   /// Soft cap (chars) on a single in-progress XML element before the
   /// connection is killed with `<policy-violation/>`. Counted as the
   /// number of UTF-8-decoded characters buffered by the parser without
   /// yet emitting a complete stanza; benign chat traffic stays well
   /// below the default 256 KB.
   final int maxStanzaSize;
+
   /// Hard cap on total concurrent client connections across all IPs.
   /// Excess accepts are dropped (socket destroyed) and emitted via the
   /// `rate-limit` event. Counts the live socket only — not yet-bound
   /// resources — because the goal is to bound RAM/FD usage.
   final int maxConnections;
+
   /// Hard cap on concurrent client connections from a single peer IP.
   /// Same drop-on-exceed semantics as [maxConnections]. Default 50 is
   /// generous enough to survive shared NAT (e.g. a phone carrier CGNAT
@@ -282,6 +287,7 @@ class Server {
   /// reconnecting after network blips but stops accept-flood DoS.
   final int maxAcceptsPerIp;
   final Duration acceptWindow;
+
   /// Sliding-window cap on RFC 6121 presence subscription stanzas
   /// (`subscribe`/`subscribed`/`unsubscribe`/`unsubscribed`) per
   /// sender bare JID within [subscriptionWindow]. Excess requests
@@ -291,6 +297,7 @@ class Server {
   /// contacts in bulk but stops spammers cold.
   final int maxSubscriptionsPerSender;
   final Duration subscriptionWindow;
+
   /// XEP-0198 server-side ack-request scheduler (C27). When > 0 the
   /// server periodically sends `<r/>` after a client enables SM and
   /// tears the stream down with `<connection-timeout/>` if no `<a/>`
@@ -338,6 +345,7 @@ class Server {
   final Map<String, AdHocCommand> _adHocCommands;
   final Map<String, _AdHocSession> _adHocSessions = {};
   int _adHocSessionSeq = 0;
+
   /// Bare JIDs that may execute XEP-0133 admin commands (and any
   /// user-supplied [AdHocCommand] with `adminOnly: true`). Non-admin
   /// requesters get `<forbidden/>` and admin-only commands are
@@ -613,8 +621,10 @@ class Server {
   bool _recordSubscription(String senderBare) {
     final now = DateTime.now();
     final cutoff = now.subtract(subscriptionWindow);
-    final list =
-        _subscriptionsBySender.putIfAbsent(senderBare, () => <DateTime>[]);
+    final list = _subscriptionsBySender.putIfAbsent(
+      senderBare,
+      () => <DateTime>[],
+    );
     list.removeWhere((t) => t.isBefore(cutoff));
     if (list.length >= maxSubscriptionsPerSender) return false;
     list.add(now);
@@ -637,7 +647,7 @@ class Server {
   /// binding (push service JID + node + optional publish-options form),
   /// and the original stanza.
   void Function(String userBare, PushBinding binding, Element stanza)?
-      onPushNotification;
+  onPushNotification;
 
   /// Server-targeted IQ hook: invoked at the top of the server IQ
   /// dispatcher. Return `true` to claim the IQ (the server will not run
@@ -679,8 +689,9 @@ class Server {
       onResumed: _onResumed,
       maxStanzaSize: maxStanzaSize,
       authAllowed: clientIp == null ? null : () => _ipAuthAllowed(clientIp),
-      recordAuthFailure:
-          clientIp == null ? null : () => _recordAuthFailureForIp(clientIp),
+      recordAuthFailure: clientIp == null
+          ? null
+          : () => _recordAuthFailureForIp(clientIp),
       redirectTo: redirectPolicy?.call(clientIp),
       smAckRequestInterval: smAckRequestInterval,
       smAckTimeout: smAckTimeout,
@@ -1325,12 +1336,7 @@ class Server {
 
     final discoQ = iq.getChild('query', nsDiscoInfo);
     if (discoQ != null && type == 'get') {
-      _replyDiscoInfo(
-        from,
-        id,
-        node: discoQ.attrs['node'],
-        original: iq,
-      );
+      _replyDiscoInfo(from, id, node: discoQ.attrs['node'], original: iq);
       return;
     }
 
@@ -1602,7 +1608,8 @@ class Server {
     if (submit == null || submit.attrs['type'] != 'submit') {
       final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
       form.c('title').t('Setting the Service Outage Status');
-      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+      form
+          .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
           .c('value')
           .t(nsSos);
       final sev = form.c('field', {
@@ -1638,8 +1645,7 @@ class Server {
       for (final line in _sosFields['plan'] ?? const <String>[]) {
         plan.c('value').t(line);
       }
-      return AdHocResult.executing(
-          payload: form, defaultAction: 'complete');
+      return AdHocResult.executing(payload: form, defaultAction: 'complete');
     }
     final fields = _formFields(submit);
     for (final v in sosVars) {
@@ -1651,10 +1657,11 @@ class Server {
       }
     }
     return AdHocResult.completed(
-        noteType: 'info',
-        noteText: _sosFields.values.any((v) => v.isNotEmpty)
-            ? 'outage status set'
-            : 'outage status cleared');
+      noteType: 'info',
+      noteText: _sosFields.values.any((v) => v.isNotEmpty)
+          ? 'outage status set'
+          : 'outage status cleared',
+    );
   }
 
   /// XEP-0337 Event Logging: render [log] as a `<message type='headline'>`
@@ -1942,14 +1949,11 @@ class Server {
         final out = reply.c('pubsub', {'xmlns': nsPubsubOwner})
           ..c('affiliations');
         for (final node in pepStore.nodes(ownerBare)) {
-          out.children
-              .whereType<Element>()
-              .first
-              .c('affiliation', {
-                'jid': ownerBare,
-                'affiliation': 'owner',
-                'node': node,
-              });
+          out.children.whereType<Element>().first.c('affiliation', {
+            'jid': ownerBare,
+            'affiliation': 'owner',
+            'node': node,
+          });
         }
         _deliverToJid(from, reply);
         return;
@@ -2029,8 +2033,7 @@ class Server {
       };
       final expectedName = _pepPayloadNames[node];
       if (expectedName != null) {
-        if (payload.name != expectedName ||
-            payload.attrs['xmlns'] != node) {
+        if (payload.name != expectedName || payload.attrs['xmlns'] != node) {
           _replyIqError(from, id, 'bad-request', 'modify');
           return;
         }
@@ -2053,10 +2056,10 @@ class Server {
         'from': ownerBare,
         'to': from.toString(),
       });
-      reply
-          .c('pubsub', {'xmlns': nsPubsub})
-          .c('publish', {'node': node})
-          .c('item', {'id': itemId});
+      reply.c('pubsub', {'xmlns': nsPubsub}).c('publish', {'node': node}).c(
+        'item',
+        {'id': itemId},
+      );
       _deliverToJid(from, reply);
       _broadcastPepEvent(owner, node, itemId, payload);
       return;
@@ -2093,20 +2096,16 @@ class Server {
       }
       final maxStr = itemsQ.attrs['max_items'];
       final max = maxStr == null ? null : int.tryParse(maxStr);
-      final items = pepStore.items(
-        ownerBare: ownerBare,
-        node: node,
-        max: max,
-      );
+      final items = pepStore.items(ownerBare: ownerBare, node: node, max: max);
       final reply = Element('iq', {
         'type': 'result',
         'id': id,
         'from': ownerBare,
         'to': from.toString(),
       });
-      final out = reply
-          .c('pubsub', {'xmlns': nsPubsub})
-          .c('items', {'node': node});
+      final out = reply.c('pubsub', {'xmlns': nsPubsub}).c('items', {
+        'node': node,
+      });
       for (final it in items) {
         final ie = out.c('item', {'id': it.id});
         ie.appendChild(_cloneElement(it.payload));
@@ -2137,14 +2136,10 @@ class Server {
         'from': ownerBare,
         'to': from.toString(),
       });
-      final affs =
-          reply.c('pubsub', {'xmlns': nsPubsub}).c('affiliations');
+      final affs = reply.c('pubsub', {'xmlns': nsPubsub}).c('affiliations');
       if (fromBare == ownerBare) {
         for (final node in pepStore.nodes(ownerBare)) {
-          affs.c('affiliation', {
-            'node': node,
-            'affiliation': 'owner',
-          });
+          affs.c('affiliation', {'node': node, 'affiliation': 'owner'});
         }
       }
       _deliverToJid(from, reply);
@@ -2154,10 +2149,7 @@ class Server {
     _replyIqError(from, id, 'feature-not-implemented', 'cancel');
   }
 
-  bool _canSeePep({
-    required String ownerBare,
-    required String requesterBare,
-  }) {
+  bool _canSeePep({required String ownerBare, required String requesterBare}) {
     if (ownerBare == requesterBare) return true;
     for (final it in _effectiveRoster(ownerBare)) {
       if (it.jid.bare().toString() == requesterBare) {
@@ -2168,8 +2160,7 @@ class Server {
     return false;
   }
 
-  void _replyPepDiscoInfo(
-      JID requester, Element iq, JID owner, String node) {
+  void _replyPepDiscoInfo(JID requester, Element iq, JID owner, String node) {
     final id = iq.attrs['id'] ?? '';
     final reply = Element('iq', {
       'type': 'result',
@@ -2196,8 +2187,9 @@ class Server {
     });
     final q = reply.c('query', {'xmlns': nsDiscoItems});
     if (_canSeePep(
-        ownerBare: ownerBare,
-        requesterBare: requester.bare().toString())) {
+      ownerBare: ownerBare,
+      requesterBare: requester.bare().toString(),
+    )) {
       for (final node in pepStore.nodes(ownerBare)) {
         q.c('item', {'jid': ownerBare, 'node': node});
       }
@@ -2222,9 +2214,7 @@ class Server {
         'to': recipBare,
         'type': 'headline',
       });
-      msg
-          .c('event', {'xmlns': nsPubsubEvent})
-          .c('delete', {'node': node});
+      msg.c('event', {'xmlns': nsPubsubEvent}).c('delete', {'node': node});
       for (final s in list) {
         unawaited(s.deliver(msg));
       }
@@ -2373,8 +2363,11 @@ class Server {
     final hash = sha1.convert(bytes).toString();
     // Skip if PEP already has this hash (avoid feedback loop with
     // _syncAvatarFromPep when both publish to the other).
-    final existing =
-        pepStore.items(ownerBare: bareJid, node: nsAvatarData, max: 1);
+    final existing = pepStore.items(
+      ownerBare: bareJid,
+      node: nsAvatarData,
+      max: 1,
+    );
     if (existing.isNotEmpty && existing.last.id == hash) return;
 
     final dataEl = Element('data', {'xmlns': nsAvatarData})..t(b64);
@@ -2406,8 +2399,11 @@ class Server {
   /// `urn:xmpp:avatar:data` item (binary) and the matching
   /// `urn:xmpp:avatar:metadata` `<info type>` (mime type).
   void _syncAvatarFromPep(String bareJid) {
-    final dataItems =
-        pepStore.items(ownerBare: bareJid, node: nsAvatarData, max: 1);
+    final dataItems = pepStore.items(
+      ownerBare: bareJid,
+      node: nsAvatarData,
+      max: 1,
+    );
     if (dataItems.isEmpty) return;
     final dataItem = dataItems.last;
     if (dataItem.payload.name != 'data') return;
@@ -2430,14 +2426,13 @@ class Server {
       }
     }
 
-    final existing = vcardStore.get(bareJid) ??
-        Element('vCard', {'xmlns': nsVCard});
+    final existing =
+        vcardStore.get(bareJid) ?? Element('vCard', {'xmlns': nsVCard});
     final vc = _cloneElement(existing);
     // Skip if vCard already carries the same binary (avoid feedback
     // loop with _syncAvatarFromVCard).
     final curBinval = vc.getChild('PHOTO')?.getChildText('BINVAL');
-    if (curBinval != null &&
-        curBinval.replaceAll(RegExp(r'\s+'), '') == b64) {
+    if (curBinval != null && curBinval.replaceAll(RegExp(r'\s+'), '') == b64) {
       return;
     }
     vc.children.removeWhere((e) => e is Element && e.name == 'PHOTO');
@@ -2524,740 +2519,821 @@ class Server {
   ///   - `#get-online-users-list` (XEP-0133 §4.2)
   ///   - `#get-registered-users-num` (XEP-0133 §4.5)
   List<AdHocCommand> _builtinAdminCommands() => [
-        AdHocCommand(
-          node: '$nsAdmin#get-online-users-num',
-          name: 'Get Number of Online Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final n = _sessions.length;
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            x.c('field', {'var': 'onlineuserstotal', 'label': 'Number of online users'})
-                .c('value')
-                .t('$n');
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-online-users-list',
-          name: 'Get List of Online Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final jids = _sessions.keys.toList()..sort();
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            final field = x.c('field', {
-              'var': 'onlineuserjids',
-              'label': 'The list of online users',
-              'type': 'jid-multi',
-            });
-            for (final j in jids) {
-              field.c('value').t(j);
-            }
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-registered-users-num',
-          name: 'Get Number of Registered Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final n = userStore.listUsers().length;
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            x.c('field', {
+    AdHocCommand(
+      node: '$nsAdmin#get-online-users-num',
+      name: 'Get Number of Online Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final n = _sessions.length;
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        x
+            .c('field', {
+              'var': 'onlineuserstotal',
+              'label': 'Number of online users',
+            })
+            .c('value')
+            .t('$n');
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-online-users-list',
+      name: 'Get List of Online Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final jids = _sessions.keys.toList()..sort();
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        final field = x.c('field', {
+          'var': 'onlineuserjids',
+          'label': 'The list of online users',
+          'type': 'jid-multi',
+        });
+        for (final j in jids) {
+          field.c('value').t(j);
+        }
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-registered-users-num',
+      name: 'Get Number of Registered Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final n = userStore.listUsers().length;
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        x
+            .c('field', {
               'var': 'registereduserstotal',
               'label': 'Number of registered users',
-            }).c('value').t('$n');
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#add-user',
-          name: 'Add User',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Adding a User');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+            })
+            .c('value')
+            .t('$n');
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#add-user',
+      name: 'Add User',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Adding a User');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjid',
                 'type': 'jid-single',
                 'label': 'The account to be created',
-              }).c('required');
-              form.c('field', {
+              })
+              .c('required');
+          form
+              .c('field', {
                 'var': 'password',
                 'type': 'text-private',
                 'label': 'The password for this account',
-              }).c('required');
-              form.c('field', {
-                'var': 'password-verify',
-                'type': 'text-private',
-                'label': 'Retype password',
-              });
-              form.c('field', {
-                'var': 'email',
-                'type': 'text-single',
-                'label': 'Email address',
-              });
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
-            }
-            final fields = _formFields(submit);
-            final jidStr = fields['accountjid']?.firstOrNull ?? '';
-            final pass = fields['password']?.firstOrNull ?? '';
-            final verify = fields['password-verify']?.firstOrNull;
-            if (jidStr.isEmpty || pass.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'accountjid and password are required');
-            }
-            if (verify != null && verify.isNotEmpty && verify != pass) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'passwords do not match');
-            }
-            final JID newJid;
-            try {
-              newJid = parseJid(jidStr);
-            } catch (_) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'invalid accountjid');
-            }
-            if (newJid.domain != domain) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'accountjid must be on $domain');
-            }
-            if (!userStore.register(newJid.local, pass)) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'account already exists');
-            }
-            return AdHocResult.completed(
-                noteType: 'info',
-                noteText: 'created ${newJid.bare()}');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#delete-user',
-          name: 'Delete User',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Deleting a User');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+              })
+              .c('required');
+          form.c('field', {
+            'var': 'password-verify',
+            'type': 'text-private',
+            'label': 'Retype password',
+          });
+          form.c('field', {
+            'var': 'email',
+            'type': 'text-single',
+            'label': 'Email address',
+          });
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final fields = _formFields(submit);
+        final jidStr = fields['accountjid']?.firstOrNull ?? '';
+        final pass = fields['password']?.firstOrNull ?? '';
+        final verify = fields['password-verify']?.firstOrNull;
+        if (jidStr.isEmpty || pass.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid and password are required',
+          );
+        }
+        if (verify != null && verify.isNotEmpty && verify != pass) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'passwords do not match',
+          );
+        }
+        final JID newJid;
+        try {
+          newJid = parseJid(jidStr);
+        } catch (_) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'invalid accountjid',
+          );
+        }
+        if (newJid.domain != domain) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid must be on $domain',
+          );
+        }
+        if (!userStore.register(newJid.local, pass)) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'account already exists',
+          );
+        }
+        return AdHocResult.completed(
+          noteType: 'info',
+          noteText: 'created ${newJid.bare()}',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#delete-user',
+      name: 'Delete User',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Deleting a User');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjids',
                 'type': 'jid-multi',
                 'label': 'The accounts to be deleted',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final jids = _formFields(submit)['accountjids'] ?? const <String>[];
+        if (jids.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'no accountjids supplied',
+          );
+        }
+        final removed = <String>[];
+        final skipped = <String>[];
+        for (final j in jids) {
+          try {
+            final pj = parseJid(j);
+            if (pj.domain != domain) {
+              skipped.add(j);
+              continue;
             }
-            final jids = _formFields(submit)['accountjids'] ?? const <String>[];
-            if (jids.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'no accountjids supplied');
+            _endSessionsFor(pj.bare(), 'system-shutdown');
+            if (userStore.deleteUser(pj.local)) {
+              removed.add(pj.bare().toString());
+            } else {
+              skipped.add(j);
             }
-            final removed = <String>[];
-            final skipped = <String>[];
-            for (final j in jids) {
-              try {
-                final pj = parseJid(j);
-                if (pj.domain != domain) {
-                  skipped.add(j);
-                  continue;
-                }
-                _endSessionsFor(pj.bare(), 'system-shutdown');
-                if (userStore.deleteUser(pj.local)) {
-                  removed.add(pj.bare().toString());
-                } else {
-                  skipped.add(j);
-                }
-              } catch (_) {
-                skipped.add(j);
-              }
-            }
-            return AdHocResult.completed(
-                noteType: skipped.isEmpty ? 'info' : 'warn',
-                noteText:
-                    'deleted ${removed.length}; skipped ${skipped.length}');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#end-user-session',
-          name: 'End User Session',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Ending a User Session');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+          } catch (_) {
+            skipped.add(j);
+          }
+        }
+        return AdHocResult.completed(
+          noteType: skipped.isEmpty ? 'info' : 'warn',
+          noteText: 'deleted ${removed.length}; skipped ${skipped.length}',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#end-user-session',
+      name: 'End User Session',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Ending a User Session');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjids',
                 'type': 'jid-multi',
                 'label': 'The accounts whose sessions will end',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
-            }
-            final jids = _formFields(submit)['accountjids'] ?? const <String>[];
-            if (jids.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'no accountjids supplied');
-            }
-            var killed = 0;
-            for (final j in jids) {
-              try {
-                final pj = parseJid(j);
-                if (pj.domain != domain) continue;
-                killed += _endSessionsFor(pj.bare(), 'policy-violation');
-              } catch (_) {}
-            }
-            return AdHocResult.completed(
-                noteType: 'info',
-                noteText: 'ended $killed session(s)');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#announce',
-          name: 'Send Announcement to Online Users',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Sending Announcement to Online Users');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
-                'var': 'subject',
-                'type': 'text-single',
-                'label': 'Subject',
-              });
-              form.c('field', {
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final jids = _formFields(submit)['accountjids'] ?? const <String>[];
+        if (jids.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'no accountjids supplied',
+          );
+        }
+        var killed = 0;
+        for (final j in jids) {
+          try {
+            final pj = parseJid(j);
+            if (pj.domain != domain) continue;
+            killed += _endSessionsFor(pj.bare(), 'policy-violation');
+          } catch (_) {}
+        }
+        return AdHocResult.completed(
+          noteType: 'info',
+          noteText: 'ended $killed session(s)',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#announce',
+      name: 'Send Announcement to Online Users',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Sending Announcement to Online Users');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form.c('field', {
+            'var': 'subject',
+            'type': 'text-single',
+            'label': 'Subject',
+          });
+          form
+              .c('field', {
                 'var': 'body',
                 'type': 'text-multi',
                 'label': 'Announcement',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final fields = _formFields(submit);
+        final body = (fields['body'] ?? const <String>[]).join('\n');
+        final subject = fields['subject']?.firstOrNull;
+        if (body.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'announcement body is empty',
+          );
+        }
+        var delivered = 0;
+        for (final entry in _sessions.entries) {
+          for (final s in List<ServerStream>.from(entry.value)) {
+            final to = s.boundJid;
+            if (to == null) continue;
+            final msg = Element('message', {
+              'type': 'headline',
+              'from': domain,
+              'to': to.toString(),
+            });
+            if (subject != null && subject.isNotEmpty) {
+              msg.c('subject').t(subject);
             }
-            final fields = _formFields(submit);
-            final body = (fields['body'] ?? const <String>[]).join('\n');
-            final subject = fields['subject']?.firstOrNull;
-            if (body.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'announcement body is empty');
-            }
-            var delivered = 0;
-            for (final entry in _sessions.entries) {
-              for (final s in List<ServerStream>.from(entry.value)) {
-                final to = s.boundJid;
-                if (to == null) continue;
-                final msg = Element('message', {
-                  'type': 'headline',
-                  'from': domain,
-                  'to': to.toString(),
-                });
-                if (subject != null && subject.isNotEmpty) {
-                  msg.c('subject').t(subject);
-                }
-                msg.c('body').t(body);
-                _deliverToJid(to, msg);
-                delivered++;
-              }
-            }
-            return AdHocResult.completed(
-                noteType: 'info',
-                noteText: 'announcement delivered to $delivered session(s)');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#set-motd',
-          name: 'Set Message of the Day',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) =>
-              _motdSetOrEdit(cmd, prefill: false),
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#edit-motd',
-          name: 'Edit Message of the Day',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) =>
-              _motdSetOrEdit(cmd, prefill: true),
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#delete-motd',
-          name: 'Delete Message of the Day',
-          adminOnly: true,
-          execute: (_, __) {
-            _motdSubject = null;
-            _motdBody = null;
-            return null;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#set-welcome',
-          name: 'Set Welcome Message',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) => _welcomeSet(cmd),
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#delete-welcome',
-          name: 'Delete Welcome Message',
-          adminOnly: true,
-          execute: (_, __) {
-            _welcomeSubject = null;
-            _welcomeBody = null;
-            // Re-arm: if a new welcome is set later, prior recipients
-            // should receive it the next time they bind.
-            _welcomed.clear();
-            return null;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#edit-blacklist',
-          name: 'Edit Blacklist',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) =>
-              _editBlockList(cmd, whitelist: false),
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#edit-whitelist',
-          name: 'Edit Whitelist',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) =>
-              _editBlockList(cmd, whitelist: true),
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#shutdown',
-          name: 'Shut Down Service',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) =>
-              _shutdownOrRestart(cmd, restart: false),
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#restart',
-          name: 'Restart Service',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) =>
-              _shutdownOrRestart(cmd, restart: true),
-        ),
-        AdHocCommand(
-          node: '$nsSos#set',
-          name: 'Set Service Outage Status',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) => _sosSet(cmd),
-        ),
-        AdHocCommand(
-          node: '$nsSos#clear',
-          name: 'Clear Service Outage Status',
-          adminOnly: true,
-          execute: (_, __) {
-            _sosFields.clear();
-            return null;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#change-user-password',
-          name: 'Change User Password',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Changing a User Password');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+            msg.c('body').t(body);
+            _deliverToJid(to, msg);
+            delivered++;
+          }
+        }
+        return AdHocResult.completed(
+          noteType: 'info',
+          noteText: 'announcement delivered to $delivered session(s)',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#set-motd',
+      name: 'Set Message of the Day',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) =>
+          _motdSetOrEdit(cmd, prefill: false),
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#edit-motd',
+      name: 'Edit Message of the Day',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) =>
+          _motdSetOrEdit(cmd, prefill: true),
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#delete-motd',
+      name: 'Delete Message of the Day',
+      adminOnly: true,
+      execute: (_, __) {
+        _motdSubject = null;
+        _motdBody = null;
+        return null;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#set-welcome',
+      name: 'Set Welcome Message',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) => _welcomeSet(cmd),
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#delete-welcome',
+      name: 'Delete Welcome Message',
+      adminOnly: true,
+      execute: (_, __) {
+        _welcomeSubject = null;
+        _welcomeBody = null;
+        // Re-arm: if a new welcome is set later, prior recipients
+        // should receive it the next time they bind.
+        _welcomed.clear();
+        return null;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#edit-blacklist',
+      name: 'Edit Blacklist',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) =>
+          _editBlockList(cmd, whitelist: false),
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#edit-whitelist',
+      name: 'Edit Whitelist',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) =>
+          _editBlockList(cmd, whitelist: true),
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#shutdown',
+      name: 'Shut Down Service',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) =>
+          _shutdownOrRestart(cmd, restart: false),
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#restart',
+      name: 'Restart Service',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) =>
+          _shutdownOrRestart(cmd, restart: true),
+    ),
+    AdHocCommand(
+      node: '$nsSos#set',
+      name: 'Set Service Outage Status',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) => _sosSet(cmd),
+    ),
+    AdHocCommand(
+      node: '$nsSos#clear',
+      name: 'Clear Service Outage Status',
+      adminOnly: true,
+      execute: (_, __) {
+        _sosFields.clear();
+        return null;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#change-user-password',
+      name: 'Change User Password',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Changing a User Password');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjid',
                 'type': 'jid-single',
                 'label': 'The account for which the password will be changed',
-              }).c('required');
-              form.c('field', {
+              })
+              .c('required');
+          form
+              .c('field', {
                 'var': 'password',
                 'type': 'text-private',
                 'label': 'The new password for this account',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
-            }
-            final fields = _formFields(submit);
-            final jidStr = fields['accountjid']?.firstOrNull ?? '';
-            final pass = fields['password']?.firstOrNull ?? '';
-            if (jidStr.isEmpty || pass.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'accountjid and password are required');
-            }
-            final JID pj;
-            try {
-              pj = parseJid(jidStr);
-            } catch (_) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'invalid accountjid');
-            }
-            if (pj.domain != domain) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'accountjid must be on $domain');
-            }
-            if (!userStore.setPassword(pj.local, pass)) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'no such account or store is read-only');
-            }
-            return AdHocResult.completed(
-                noteType: 'info',
-                noteText: 'password changed for ${pj.bare()}');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-user-roster',
-          name: "Get User's Roster",
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t("Getting a User's Roster");
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final fields = _formFields(submit);
+        final jidStr = fields['accountjid']?.firstOrNull ?? '';
+        final pass = fields['password']?.firstOrNull ?? '';
+        if (jidStr.isEmpty || pass.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid and password are required',
+          );
+        }
+        final JID pj;
+        try {
+          pj = parseJid(jidStr);
+        } catch (_) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'invalid accountjid',
+          );
+        }
+        if (pj.domain != domain) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid must be on $domain',
+          );
+        }
+        if (!userStore.setPassword(pj.local, pass)) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'no such account or store is read-only',
+          );
+        }
+        return AdHocResult.completed(
+          noteType: 'info',
+          noteText: 'password changed for ${pj.bare()}',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-user-roster',
+      name: "Get User's Roster",
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t("Getting a User's Roster");
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjid',
                 'type': 'jid-single',
                 'label': 'The account whose roster will be retrieved',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
-            }
-            final jidStr =
-                _formFields(submit)['accountjid']?.firstOrNull ?? '';
-            if (jidStr.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'accountjid is required');
-            }
-            final JID pj;
-            try {
-              pj = parseJid(jidStr);
-            } catch (_) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'invalid accountjid');
-            }
-            if (pj.domain != domain) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'accountjid must be on $domain');
-            }
-            final items = rosterStore.get(pj.bare().toString());
-            final q = Element('query', {'xmlns': nsRoster});
-            for (final it in items) {
-              q.appendChild(it.toXml());
-            }
-            return AdHocResult.completed(payload: q);
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-user-lastlogin',
-          name: "Get User's Last Login Time",
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t("Getting User's Last Login Time");
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final jidStr = _formFields(submit)['accountjid']?.firstOrNull ?? '';
+        if (jidStr.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid is required',
+          );
+        }
+        final JID pj;
+        try {
+          pj = parseJid(jidStr);
+        } catch (_) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'invalid accountjid',
+          );
+        }
+        if (pj.domain != domain) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid must be on $domain',
+          );
+        }
+        final items = rosterStore.get(pj.bare().toString());
+        final q = Element('query', {'xmlns': nsRoster});
+        for (final it in items) {
+          q.appendChild(it.toXml());
+        }
+        return AdHocResult.completed(payload: q);
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-user-lastlogin',
+      name: "Get User's Last Login Time",
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t("Getting User's Last Login Time");
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjid',
                 'type': 'jid-single',
-                'label': 'The account for which the last login time will be retrieved',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
-            }
-            final jidStr =
-                _formFields(submit)['accountjid']?.firstOrNull ?? '';
-            if (jidStr.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'accountjid is required');
-            }
-            final JID pj;
-            try {
-              pj = parseJid(jidStr);
-            } catch (_) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'invalid accountjid');
-            }
-            if (pj.domain != domain) {
-              return AdHocResult.completed(
-                  noteType: 'error',
-                  noteText: 'accountjid must be on $domain');
-            }
-            final bare = pj.bare().toString();
-            final online = _sessions[bare]?.isNotEmpty ?? false;
-            final last = _lastLogout[bare];
-            final value = online
-                ? 'online'
-                : (last?.toUtc().toIso8601String() ?? 'never');
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            x.c('field', {
+                'label':
+                    'The account for which the last login time will be retrieved',
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final jidStr = _formFields(submit)['accountjid']?.firstOrNull ?? '';
+        if (jidStr.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid is required',
+          );
+        }
+        final JID pj;
+        try {
+          pj = parseJid(jidStr);
+        } catch (_) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'invalid accountjid',
+          );
+        }
+        if (pj.domain != domain) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'accountjid must be on $domain',
+          );
+        }
+        final bare = pj.bare().toString();
+        final online = _sessions[bare]?.isNotEmpty ?? false;
+        final last = _lastLogout[bare];
+        final value = online
+            ? 'online'
+            : (last?.toUtc().toIso8601String() ?? 'never');
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        x
+            .c('field', {
               'var': 'lastlogin',
               'label': 'Last login (or "online" / "never")',
-            }).c('value').t(value);
-            return AdHocResult.completed(payload: x);
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-registered-users-list',
-          name: 'Get List of Registered Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final users = userStore.listUsers().toList()..sort();
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            final field = x.c('field', {
-              'var': 'registereduserjids',
-              'label': 'The list of registered users',
-              'type': 'jid-multi',
-            });
-            for (final u in users) {
-              field.c('value').t('$u@$domain');
-            }
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-active-users-num',
-          name: 'Get Number of Active Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final n = _sessions.length;
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            x.c('field', {
+            })
+            .c('value')
+            .t(value);
+        return AdHocResult.completed(payload: x);
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-registered-users-list',
+      name: 'Get List of Registered Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final users = userStore.listUsers().toList()..sort();
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        final field = x.c('field', {
+          'var': 'registereduserjids',
+          'label': 'The list of registered users',
+          'type': 'jid-multi',
+        });
+        for (final u in users) {
+          field.c('value').t('$u@$domain');
+        }
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-active-users-num',
+      name: 'Get Number of Active Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final n = _sessions.length;
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        x
+            .c('field', {
               'var': 'activeuserstotal',
               'label': 'Number of active users',
-            }).c('value').t('$n');
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-active-users-list',
-          name: 'Get List of Active Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final jids = _sessions.keys.toList()..sort();
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            final field = x.c('field', {
-              'var': 'activeuserjids',
-              'label': 'The list of active users',
-              'type': 'jid-multi',
-            });
-            for (final j in jids) {
-              field.c('value').t(j);
-            }
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#disable-user',
-          name: 'Disable a User',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Disabling a User');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+            })
+            .c('value')
+            .t('$n');
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-active-users-list',
+      name: 'Get List of Active Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final jids = _sessions.keys.toList()..sort();
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        final field = x.c('field', {
+          'var': 'activeuserjids',
+          'label': 'The list of active users',
+          'type': 'jid-multi',
+        });
+        for (final j in jids) {
+          field.c('value').t(j);
+        }
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#disable-user',
+      name: 'Disable a User',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Disabling a User');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjids',
                 'type': 'jid-multi',
                 'label': 'The accounts to be disabled',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final jids = _formFields(submit)['accountjids'] ?? const <String>[];
+        if (jids.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'no accountjids supplied',
+          );
+        }
+        final disabled = <String>[];
+        final skipped = <String>[];
+        for (final j in jids) {
+          try {
+            final pj = parseJid(j);
+            if (pj.domain != domain) {
+              skipped.add(j);
+              continue;
             }
-            final jids =
-                _formFields(submit)['accountjids'] ?? const <String>[];
-            if (jids.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'no accountjids supplied');
+            if (userStore.disableUser(pj.local)) {
+              _endSessionsFor(pj.bare(), 'policy-violation');
+              disabled.add(pj.bare().toString());
+            } else {
+              skipped.add(j);
             }
-            final disabled = <String>[];
-            final skipped = <String>[];
-            for (final j in jids) {
-              try {
-                final pj = parseJid(j);
-                if (pj.domain != domain) {
-                  skipped.add(j);
-                  continue;
-                }
-                if (userStore.disableUser(pj.local)) {
-                  _endSessionsFor(pj.bare(), 'policy-violation');
-                  disabled.add(pj.bare().toString());
-                } else {
-                  skipped.add(j);
-                }
-              } catch (_) {
-                skipped.add(j);
-              }
-            }
-            return AdHocResult.completed(
-                noteType: skipped.isEmpty ? 'info' : 'warn',
-                noteText:
-                    'disabled ${disabled.length}; skipped ${skipped.length}');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#reenable-user',
-          name: 'Re-Enable a User',
-          adminOnly: true,
-          executeStaged: (from, cmd, action, sid) {
-            final submit = cmd.getChild('x', nsXData);
-            if (submit == null || submit.attrs['type'] != 'submit') {
-              final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-              form.c('title').t('Re-Enabling a User');
-              form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                  .c('value')
-                  .t(nsAdmin);
-              form.c('field', {
+          } catch (_) {
+            skipped.add(j);
+          }
+        }
+        return AdHocResult.completed(
+          noteType: skipped.isEmpty ? 'info' : 'warn',
+          noteText: 'disabled ${disabled.length}; skipped ${skipped.length}',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#reenable-user',
+      name: 'Re-Enable a User',
+      adminOnly: true,
+      executeStaged: (from, cmd, action, sid) {
+        final submit = cmd.getChild('x', nsXData);
+        if (submit == null || submit.attrs['type'] != 'submit') {
+          final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
+          form.c('title').t('Re-Enabling a User');
+          form
+              .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+              .c('value')
+              .t(nsAdmin);
+          form
+              .c('field', {
                 'var': 'accountjids',
                 'type': 'jid-multi',
                 'label': 'The accounts to be re-enabled',
-              }).c('required');
-              return AdHocResult.executing(
-                  payload: form, defaultAction: 'complete');
+              })
+              .c('required');
+          return AdHocResult.executing(
+            payload: form,
+            defaultAction: 'complete',
+          );
+        }
+        final jids = _formFields(submit)['accountjids'] ?? const <String>[];
+        if (jids.isEmpty) {
+          return AdHocResult.completed(
+            noteType: 'error',
+            noteText: 'no accountjids supplied',
+          );
+        }
+        final reenabled = <String>[];
+        final skipped = <String>[];
+        for (final j in jids) {
+          try {
+            final pj = parseJid(j);
+            if (pj.domain != domain) {
+              skipped.add(j);
+              continue;
             }
-            final jids =
-                _formFields(submit)['accountjids'] ?? const <String>[];
-            if (jids.isEmpty) {
-              return AdHocResult.completed(
-                  noteType: 'error', noteText: 'no accountjids supplied');
+            if (userStore.reenableUser(pj.local)) {
+              reenabled.add(pj.bare().toString());
+            } else {
+              skipped.add(j);
             }
-            final reenabled = <String>[];
-            final skipped = <String>[];
-            for (final j in jids) {
-              try {
-                final pj = parseJid(j);
-                if (pj.domain != domain) {
-                  skipped.add(j);
-                  continue;
-                }
-                if (userStore.reenableUser(pj.local)) {
-                  reenabled.add(pj.bare().toString());
-                } else {
-                  skipped.add(j);
-                }
-              } catch (_) {
-                skipped.add(j);
-              }
-            }
-            return AdHocResult.completed(
-                noteType: skipped.isEmpty ? 'info' : 'warn',
-                noteText:
-                    're-enabled ${reenabled.length}; skipped ${skipped.length}');
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-disabled-users-num',
-          name: 'Get Number of Disabled Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final n = userStore.listDisabledUsers().length;
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            x.c('field', {
+          } catch (_) {
+            skipped.add(j);
+          }
+        }
+        return AdHocResult.completed(
+          noteType: skipped.isEmpty ? 'info' : 'warn',
+          noteText: 're-enabled ${reenabled.length}; skipped ${skipped.length}',
+        );
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-disabled-users-num',
+      name: 'Get Number of Disabled Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final n = userStore.listDisabledUsers().length;
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        x
+            .c('field', {
               'var': 'disableduserstotal',
               'label': 'Number of disabled users',
-            }).c('value').t('$n');
-            return x;
-          },
-        ),
-        AdHocCommand(
-          node: '$nsAdmin#get-disabled-users-list',
-          name: 'Get List of Disabled Users',
-          adminOnly: true,
-          execute: (_, __) {
-            final users = userStore.listDisabledUsers().toList()..sort();
-            final x = Element('x', {
-              'xmlns': nsXData,
-              'type': 'result',
-            });
-            x.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
-                .c('value')
-                .t(nsAdmin);
-            final field = x.c('field', {
-              'var': 'disableduserjids',
-              'label': 'The list of disabled users',
-              'type': 'jid-multi',
-            });
-            for (final u in users) {
-              field.c('value').t('$u@$domain');
-            }
-            return x;
-          },
-        ),
-      ];
+            })
+            .c('value')
+            .t('$n');
+        return x;
+      },
+    ),
+    AdHocCommand(
+      node: '$nsAdmin#get-disabled-users-list',
+      name: 'Get List of Disabled Users',
+      adminOnly: true,
+      execute: (_, __) {
+        final users = userStore.listDisabledUsers().toList()..sort();
+        final x = Element('x', {'xmlns': nsXData, 'type': 'result'});
+        x
+            .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+            .c('value')
+            .t(nsAdmin);
+        final field = x.c('field', {
+          'var': 'disableduserjids',
+          'label': 'The list of disabled users',
+          'type': 'jid-multi',
+        });
+        for (final u in users) {
+          field.c('value').t('$u@$domain');
+        }
+        return x;
+      },
+    ),
+  ];
 
   /// Shared form-render / form-process for #set-motd and #edit-motd.
   /// When [prefill] is true, the rendered form is populated with the
@@ -3266,10 +3342,15 @@ class Server {
     final submit = cmd.getChild('x', nsXData);
     if (submit == null || submit.attrs['type'] != 'submit') {
       final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-      form.c('title').t(prefill
-          ? 'Editing the Message of the Day'
-          : 'Setting the Message of the Day');
-      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+      form
+          .c('title')
+          .t(
+            prefill
+                ? 'Editing the Message of the Day'
+                : 'Setting the Message of the Day',
+          );
+      form
+          .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
           .c('value')
           .t(nsAdmin);
       final subjField = form.c('field', {
@@ -3291,20 +3372,23 @@ class Server {
           bodyField.c('value').t(line);
         }
       }
-      return AdHocResult.executing(
-          payload: form, defaultAction: 'complete');
+      return AdHocResult.executing(payload: form, defaultAction: 'complete');
     }
     final fields = _formFields(submit);
     final body = (fields['body'] ?? const <String>[]).join('\n');
     final subject = fields['subject']?.firstOrNull;
     if (body.isEmpty) {
       return AdHocResult.completed(
-          noteType: 'error', noteText: 'MOTD body is empty');
+        noteType: 'error',
+        noteText: 'MOTD body is empty',
+      );
     }
     _motdSubject = subject;
     _motdBody = body;
     return AdHocResult.completed(
-        noteType: 'info', noteText: prefill ? 'MOTD updated' : 'MOTD set');
+      noteType: 'info',
+      noteText: prefill ? 'MOTD updated' : 'MOTD set',
+    );
   }
 
   /// XEP-0133 §4.5 #set-welcome form-render / submit-process.
@@ -3313,7 +3397,8 @@ class Server {
     if (submit == null || submit.attrs['type'] != 'submit') {
       final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
       form.c('title').t('Setting the Welcome Message');
-      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+      form
+          .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
           .c('value')
           .t(nsAdmin);
       form.c('field', {
@@ -3321,27 +3406,32 @@ class Server {
         'type': 'text-single',
         'label': 'Subject',
       });
-      form.c('field', {
-        'var': 'body',
-        'type': 'text-multi',
-        'label': 'Welcome Message',
-      }).c('required');
-      return AdHocResult.executing(
-          payload: form, defaultAction: 'complete');
+      form
+          .c('field', {
+            'var': 'body',
+            'type': 'text-multi',
+            'label': 'Welcome Message',
+          })
+          .c('required');
+      return AdHocResult.executing(payload: form, defaultAction: 'complete');
     }
     final fields = _formFields(submit);
     final body = (fields['body'] ?? const <String>[]).join('\n');
     final subject = fields['subject']?.firstOrNull;
     if (body.isEmpty) {
       return AdHocResult.completed(
-          noteType: 'error', noteText: 'welcome body is empty');
+        noteType: 'error',
+        noteText: 'welcome body is empty',
+      );
     }
     _welcomeSubject = subject;
     _welcomeBody = body;
     // A new welcome message should reach all users on next bind.
     _welcomed.clear();
     return AdHocResult.completed(
-        noteType: 'info', noteText: 'welcome message set');
+      noteType: 'info',
+      noteText: 'welcome message set',
+    );
   }
 
   /// XEP-0133 §3.1 / §3.2 shared form-render and submit-handler for
@@ -3354,8 +3444,11 @@ class Server {
     final submit = cmd.getChild('x', nsXData);
     if (submit == null || submit.attrs['type'] != 'submit') {
       final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-      form.c('title').t(restart ? 'Restarting the Service' : 'Shutting Down the Service');
-      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+      form
+          .c('title')
+          .t(restart ? 'Restarting the Service' : 'Shutting Down the Service');
+      form
+          .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
           .c('value')
           .t(nsAdmin);
       final delay = form.c('field', {
@@ -3364,8 +3457,20 @@ class Server {
         'label': 'Time delay before the action, in seconds',
       });
       delay.c('value').t('0');
-      for (final s in const ['0', '30', '60', '90', '120', '180', '240',
-          '300', '600', '900', '1800', '3600']) {
+      for (final s in const [
+        '0',
+        '30',
+        '60',
+        '90',
+        '120',
+        '180',
+        '240',
+        '300',
+        '600',
+        '900',
+        '1800',
+        '3600',
+      ]) {
         delay.c('option', {'label': '${s}s'}).c('value').t(s);
       }
       form.c('field', {
@@ -3373,29 +3478,31 @@ class Server {
         'type': 'text-multi',
         'label': 'Announcement (broadcast to all online users)',
       });
-      return AdHocResult.executing(
-          payload: form, defaultAction: 'complete');
+      return AdHocResult.executing(payload: form, defaultAction: 'complete');
     }
     final fields = _formFields(submit);
     final delaySec = int.tryParse(fields['delay']?.firstOrNull ?? '0') ?? 0;
-    final announcement =
-        (fields['announcement'] ?? const <String>[]).join('\n');
+    final announcement = (fields['announcement'] ?? const <String>[]).join(
+      '\n',
+    );
     if (announcement.isNotEmpty) {
-      final headline = Element('message', {
-        'type': 'headline',
-        'from': domain,
-      });
+      final headline = Element('message', {'type': 'headline', 'from': domain});
       headline.c('subject').t(restart ? 'Server restart' : 'Server shutdown');
       headline.c('body').t(announcement);
       for (final entry in _sessions.entries) {
         for (final s in entry.value) {
           final j = s.boundJid;
           if (j == null) continue;
-          final copy = Element('message',
-              Map<String, String>.from(headline.attrs)..['to'] = j.toString());
+          final copy = Element(
+            'message',
+            Map<String, String>.from(headline.attrs)..['to'] = j.toString(),
+          );
           for (final child in headline.children) {
             if (child is Element) {
-              final ec = Element(child.name, Map<String, String>.from(child.attrs));
+              final ec = Element(
+                child.name,
+                Map<String, String>.from(child.attrs),
+              );
               if (child.text.isNotEmpty) ec.t(child.text);
               copy.appendChild(ec);
             }
@@ -3413,10 +3520,11 @@ class Server {
       unawaited(close());
     });
     return AdHocResult.completed(
-        noteType: 'info',
-        noteText: restart
-            ? 'restart scheduled in ${delaySec}s'
-            : 'shutdown scheduled in ${delaySec}s');
+      noteType: 'info',
+      noteText: restart
+          ? 'restart scheduled in ${delaySec}s'
+          : 'shutdown scheduled in ${delaySec}s',
+    );
   }
 
   /// True when [from] is blocked by the current black/white list.
@@ -3453,14 +3561,18 @@ class Server {
   /// active set wholesale and kicks any newly-blocked local sessions.
   AdHocResult _editBlockList(Element cmd, {required bool whitelist}) {
     final field = whitelist ? 'whitelistjids' : 'blacklistjids';
-    final label =
-        whitelist ? 'The whitelist (JIDs or domains)' : 'The blacklist (JIDs or domains)';
+    final label = whitelist
+        ? 'The whitelist (JIDs or domains)'
+        : 'The blacklist (JIDs or domains)';
     final target = whitelist ? _whitelist : _blacklist;
     final submit = cmd.getChild('x', nsXData);
     if (submit == null || submit.attrs['type'] != 'submit') {
       final form = Element('x', {'xmlns': nsXData, 'type': 'form'});
-      form.c('title').t(whitelist ? 'Editing the Whitelist' : 'Editing the Blacklist');
-      form.c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
+      form
+          .c('title')
+          .t(whitelist ? 'Editing the Whitelist' : 'Editing the Blacklist');
+      form
+          .c('field', {'var': 'FORM_TYPE', 'type': 'hidden'})
           .c('value')
           .t(nsAdmin);
       final f = form.c('field', {
@@ -3472,8 +3584,7 @@ class Server {
       for (final v in current) {
         f.c('value').t(v);
       }
-      return AdHocResult.executing(
-          payload: form, defaultAction: 'complete');
+      return AdHocResult.executing(payload: form, defaultAction: 'complete');
     }
     final fields = _formFields(submit);
     final values = fields[field] ?? const <String>[];
@@ -3482,10 +3593,11 @@ class Server {
       ..addAll(values.where((v) => v.isNotEmpty));
     final killed = _kickBlockedSessions();
     return AdHocResult.completed(
-        noteType: 'info',
-        noteText: whitelist
-            ? 'whitelist updated (${target.length} entries, $killed session(s) kicked)'
-            : 'blacklist updated (${target.length} entries, $killed session(s) kicked)');
+      noteType: 'info',
+      noteText: whitelist
+          ? 'whitelist updated (${target.length} entries, $killed session(s) kicked)'
+          : 'blacklist updated (${target.length} entries, $killed session(s) kicked)',
+    );
   }
 
   /// Extract `<field var='X'><value>...</value>*</field>` entries from
@@ -3518,6 +3630,13 @@ class Server {
     }
     return snapshot.length;
   }
+
+  /// Public alias for [_endSessionsFor]: tear down every live stream
+  /// bound to [bareJid] with the supplied stream-error [condition]
+  /// (default `policy-violation`). Returns the number of streams
+  /// closed. Used by the admin REST surface (DELETE /api/sessions/{jid}).
+  int kickSessions(JID bareJid, {String condition = 'policy-violation'}) =>
+      _endSessionsFor(bareJid.bare(), condition);
 
   /// XEP-0050 command runner. Single-step handlers ([AdHocCommand.execute])
   /// always reply `status='completed'`. Multi-stage handlers
@@ -3579,7 +3698,8 @@ class Server {
 
       // First stage: mint a session id.
       if (sid == null || sid.isEmpty) {
-        sid = 'adhoc-${++_adHocSessionSeq}-'
+        sid =
+            'adhoc-${++_adHocSessionSeq}-'
             '${DateTime.now().microsecondsSinceEpoch}';
         session = _AdHocSession(node: node!, requester: fromBare);
         _adHocSessions[sid] = session;
@@ -3694,9 +3814,7 @@ class Server {
   void _replyMucUnique(JID requester, Element iq, JID target) {
     final id = iq.attrs['id'] ?? '';
     final bytes = List<int>.generate(16, (_) => _mucUniqueRng.nextInt(256));
-    final name = bytes
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join();
+    final name = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     final reply = Element('iq', {
       'type': 'result',
       'id': id,
@@ -3707,7 +3825,8 @@ class Server {
     _deliverToJid(requester, reply);
   }
 
-  void _replyMucDiscoItems(JID requester, Element iq, JID target) {    final id = iq.attrs['id'] ?? '';
+  void _replyMucDiscoItems(JID requester, Element iq, JID target) {
+    final id = iq.attrs['id'] ?? '';
     final muc = mucService!;
     final reply = Element('iq', {
       'type': 'result',
@@ -3742,7 +3861,11 @@ class Server {
     _deliverToJid(requester, reply);
   }
 
-  void _replyComponentDiscoItems(JID requester, Element iq, XmppComponent comp) {
+  void _replyComponentDiscoItems(
+    JID requester,
+    Element iq,
+    XmppComponent comp,
+  ) {
     final id = iq.attrs['id'] ?? '';
     final reply = Element('iq', {
       'type': 'result',
@@ -3839,8 +3962,7 @@ class Server {
   /// from the user's PEP bookmarks:1 items. Returns `null` when the
   /// PEP node is empty (caller falls back to direct private XML).
   Element? _legacyBookmarksFromPep(String ownerBare) {
-    final items =
-        pepStore.items(ownerBare: ownerBare, node: nsBookmarks2);
+    final items = pepStore.items(ownerBare: ownerBare, node: nsBookmarks2);
     if (items.isEmpty) return null;
     final storage = Element('storage', {'xmlns': nsBookmarks1});
     for (final it in items) {
@@ -3849,8 +3971,7 @@ class Server {
       final dst = Element('conference', {
         'jid': it.id,
         if (src.attrs['name'] != null) 'name': src.attrs['name']!,
-        if (src.attrs['autojoin'] != null)
-          'autojoin': src.attrs['autojoin']!,
+        if (src.attrs['autojoin'] != null) 'autojoin': src.attrs['autojoin']!,
       });
       final nick = src.getChildText('nick');
       if (nick != null && nick.isNotEmpty) dst.c('nick').t(nick);
@@ -3881,8 +4002,7 @@ class Server {
       if (pw != null && pw.isNotEmpty) payload.c('password').t(pw);
       wanted[jid] = payload;
     }
-    final existing =
-        pepStore.items(ownerBare: ownerBare, node: nsBookmarks2);
+    final existing = pepStore.items(ownerBare: ownerBare, node: nsBookmarks2);
     for (final it in existing) {
       if (!wanted.containsKey(it.id)) {
         pepStore.retract(
@@ -3902,7 +4022,6 @@ class Server {
       _broadcastPepEvent(owner, nsBookmarks2, jid, payload);
     });
   }
-
 
   // -- MAM (XEP-0313 v2, minimal: no RSM, optional 'with' filter) ---------
 
@@ -4241,7 +4360,9 @@ class Server {
     final list = _pushBindings.putIfAbsent(bare, () => []);
     // Replace any existing binding with the same (jid, node) pair.
     list.removeWhere((b) => b.service == svc && b.node == node);
-    list.add(PushBinding(service: svc, node: node, form: el.getChild('x', nsXData)));
+    list.add(
+      PushBinding(service: svc, node: node, form: el.getChild('x', nsXData)),
+    );
     _replyEmptyResult(from, id);
   }
 
@@ -4409,12 +4530,7 @@ class Server {
         break;
       }
     }
-    archive.archive(
-      fromBare: fromBare,
-      toBare: toBare,
-      stanza: msg,
-      id: sid,
-    );
+    archive.archive(fromBare: fromBare, toBare: toBare, stanza: msg, id: sid);
   }
 
   // XEP-0334 message processing hints. Returns true iff [msg] carries a
@@ -4583,8 +4699,11 @@ class Server {
       }
       final contactBare = it.jid.bare().toString();
       for (final node in pepStore.nodes(contactBare)) {
-        final items =
-            pepStore.items(ownerBare: contactBare, node: node, max: 1);
+        final items = pepStore.items(
+          ownerBare: contactBare,
+          node: node,
+          max: 1,
+        );
         if (items.isEmpty) continue;
         final last = items.last;
         final msg = Element('message', {
@@ -4650,8 +4769,7 @@ class Server {
               'from': cBare,
               'to': sBare,
             });
-            _handlePresenceSubscription(
-                approved, contactBare, 'subscribed');
+            _handlePresenceSubscription(approved, contactBare, 'subscribed');
           }
         }
       case 'subscribed':
@@ -4728,7 +4846,8 @@ class Server {
     final cBareStr = contactBare.toString();
     final proberBareStr = prober.bare().toString();
     final item = rosterStore.getItem(cBareStr, proberBareStr);
-    final allowed = item != null &&
+    final allowed =
+        item != null &&
         (item.subscription == Subscription.from ||
             item.subscription == Subscription.both);
     if (!allowed) {
@@ -4767,7 +4886,11 @@ class Server {
   /// [contactJid] (creating a fresh `none` item if missing) and push the
   /// updated item to the owner's interested resources. If the owner is
   /// already subscribed (to/both) to the contact, nothing changes.
-  void _markAskSubscribe(String ownerBare, JID contactJid, {required bool set}) {
+  void _markAskSubscribe(
+    String ownerBare,
+    JID contactJid, {
+    required bool set,
+  }) {
     final cBare = contactJid.toString();
     var existing = rosterStore.getItem(ownerBare, cBare);
     if (existing == null) {
