@@ -168,6 +168,8 @@ class ServerStream {
   ServerStreamState get state => _state;
 
   String? _authedUser;
+  String? _userAgentId;
+  String? get userAgentId => _userAgentId;
   JID? _boundJid;
   JID? get boundJid => _boundJid;
 
@@ -648,6 +650,23 @@ class ServerStream {
 
     _authedUser = user;
 
+    // XEP-0388 §5 user-agent: optional client identification. Recorded
+    // on the stream and surfaced via `sasl2-user-agent` so operators can
+    // correlate sessions / FAST tokens with a specific device.
+    final ua = el.getChild('user-agent');
+    if (ua != null) {
+      final uaId = ua.attrs['id'];
+      if (uaId != null && uaId.isNotEmpty) {
+        _userAgentId = uaId;
+        events.emit('sasl2-user-agent', {
+          'id': uaId,
+          'software': ua.getChildText('software'),
+          'device': ua.getChildText('device'),
+          'user': user,
+        });
+      }
+    }
+
     // Inline Bind 2: assign resource (from <tag/> hint if present) and
     // transition directly to online — no stream restart, no iq:set bind.
     final bind2 = el.getChild('bind', _nsBind2);
@@ -669,6 +688,23 @@ class ServerStream {
       issuedToken = userStore.issueFastToken(user);
     }
 
+    // Inline XEP-0198 SM enable: if the client included <enable/> in the
+    // SASL2 payload, activate SM now and embed <enabled/> inside the
+    // <success/> instead of forcing a separate post-auth round-trip.
+    final smInline = el.getChild('enable', _nsSm3);
+    Element? smEnabledEl;
+    if (smInline != null) {
+      _smEnabled = true;
+      _smResumable = smInline.attrs['resume'] == 'true';
+      _smId = 'sm-${DateTime.now().microsecondsSinceEpoch}';
+      smEnabledEl = Element('enabled', {
+        'xmlns': _nsSm3,
+        'id': _smId!,
+        'resume': _smResumable ? 'true' : 'false',
+        if (_smResumable) 'max': '600',
+      });
+    }
+
     final success = Element('success', {'xmlns': _nsSasl2});
     if (additionalData != null) {
       success.c('additional-data').t(additionalData);
@@ -676,6 +712,9 @@ class ServerStream {
     success.c('authorization-identifier').t(jid.toString());
     if (bind2 != null) {
       success.c('bound', {'xmlns': _nsBind2});
+    }
+    if (smEnabledEl != null) {
+      success.appendChild(smEnabledEl);
     }
     if (issuedToken != null) {
       success.c('token', {
@@ -690,6 +729,9 @@ class ServerStream {
     await _send(success);
 
     _setState(ServerStreamState.online);
+    if (smInline != null) {
+      _smStartScheduler();
+    }
     events.emit('online', jid);
   }
 
@@ -1019,6 +1061,7 @@ class ServerStream {
     sasl2.c('mechanism').t('HT-SHA-256-NONE');
     final inline = sasl2.c('inline');
     inline.c('bind', {'xmlns': _nsBind2});
+    inline.c('sm', {'xmlns': _nsSm3});
     inline.c('fast', {'xmlns': _nsFast0}).c('mechanism').t('HT-SHA-256-NONE');
     if (_inBandRegistration) {
       f.c('register', {'xmlns': _nsRegisterFeature});

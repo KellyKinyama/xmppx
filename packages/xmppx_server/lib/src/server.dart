@@ -648,6 +648,9 @@ class Server {
       _allStreams.remove(stream);
       _terminateSession(stream);
     });
+    stream.events.on('sasl2-user-agent', (Object? info, [Object? _]) {
+      events.emit('sasl2-user-agent', info);
+    });
     _allStreams.add(stream);
     events.emit('connection', stream);
     return stream;
